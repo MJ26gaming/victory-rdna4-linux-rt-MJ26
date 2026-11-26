@@ -3597,6 +3597,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
         forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
+    crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
     if hole_skip() {
         let end = if len == 0 {
