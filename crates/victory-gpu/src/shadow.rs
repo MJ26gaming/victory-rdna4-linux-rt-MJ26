@@ -1558,9 +1558,42 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: a quarter of the logical cores,
+/// 2 to 6, or `VICTORY_WIDE_THREADS` (1 to 15).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = wide_threads_from(
+            std::env::var("VICTORY_WIDE_THREADS").ok().as_deref(),
+            std::thread::available_parallelism().map_or(16, |n| n.get()),
+        );
+        tracing::info!("{n} threads kept for work spread over threads (VICTORY_WIDE_THREADS)");
+        n
+    })
+}
+
+/// [`wide_threads`] of what the variable says and the logical cores.
+fn wide_threads_from(asked: Option<&str>, cores: usize) -> usize {
+    match asked.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) if n > 0 => n.min(15),
+        _ => (cores / 4).clamp(2, 6),
+    }
+}
+
+#[cfg(test)]
+mod wide_threads_tests {
+    use super::wide_threads_from;
+
+    #[test]
+    fn asked_or_a_quarter_of_the_cores() {
+        assert_eq!(wide_threads_from(None, 16), 4);
+        assert_eq!(wide_threads_from(None, 4), 2);
+        assert_eq!(wide_threads_from(None, 64), 6);
+        assert_eq!(wide_threads_from(Some("8"), 16), 8);
+        assert_eq!(wide_threads_from(Some("40"), 16), 15);
+        assert_eq!(wide_threads_from(Some("0"), 16), 4);
+        assert_eq!(wide_threads_from(Some("x"), 16), 4);
+    }
 }
 
 fn workers() -> &'static Workers {

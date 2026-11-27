@@ -624,6 +624,47 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether an asking walks the pages without the kernel's reset, and resets
+/// only the pages it found written after (`VICTORY_ASK_NORESET=1`; off by
+/// default; after Vice-Tay `122d354`). What is answered is the same: a page
+/// found written is reset before the caller copies it, so a write after the
+/// walk is in the copy or seen by the next asking; a page not found is not
+/// reset. Under Wine a reset protects the whole range again under the
+/// process's memory lock, whatever was found.
+fn no_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ASK_NORESET").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("askings reset only the pages they found written (VICTORY_ASK_NORESET=1)");
+        }
+        on
+    })
+}
+
+/// The runs of neighbouring 4 KiB pages at `found` (addresses, in order), as
+/// (start, bytes).
+fn found_runs(found: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &at in found {
+        match runs.last_mut() {
+            Some((start, len)) if *start + *len == at => *len += KERNEL_PAGE,
+            _ => runs.push((at, KERNEL_PAGE)),
+        }
+    }
+    runs
+}
+
+/// Resets the write watch of the 4 KiB pages at `found` (in order), a run of
+/// neighbours at a time.
+fn reset_found(found: &[usize]) {
+    use windows_sys::Win32::System::Memory::ResetWriteWatch;
+    for (start, len) in found_runs(found) {
+        // SAFETY: pages the kernel just reported write-watched.
+        unsafe { ResetWriteWatch(start as *const _, len) };
+    }
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
@@ -639,10 +680,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let keep = no_reset();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
+                if keep { 0 } else { WRITE_WATCH_FLAG_RESET },
                 (first * PAGE) as *const _,
                 (last - first) * PAGE,
                 found.as_mut_ptr().cast(),
@@ -657,6 +699,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         if failed {
             return None;
+        }
+        if keep {
+            reset_found(&found[..count]);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -5830,5 +5875,17 @@ mod port7_tests {
         assert!(PORT7[P7_SKIPPED].load(Relaxed) > skipped_before, "needless takings alone were left out");
         // SAFETY: the reservation made above.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod no_reset_tests {
+    use super::{KERNEL_PAGE, found_runs};
+
+    #[test]
+    fn neighbouring_pages_are_reset_as_one() {
+        let p = KERNEL_PAGE;
+        assert_eq!(found_runs(&[]), vec![]);
+        assert_eq!(found_runs(&[10 * p, 11 * p, 12 * p, 20 * p, 22 * p, 23 * p]), vec![(10 * p, 3 * p), (20 * p, p), (22 * p, 2 * p)]);
     }
 }
