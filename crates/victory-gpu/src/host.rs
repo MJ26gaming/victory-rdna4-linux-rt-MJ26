@@ -9301,6 +9301,49 @@ impl Batch {
     }
 }
 
+const WIDE_COPY_MIN: usize = 8 << 20;
+const WIDE_COPY_PIECE: usize = 2 << 20;
+
+fn disjoint_copy(dst: usize, src: usize, len: usize) -> bool {
+    match (dst.checked_add(len), src.checked_add(len)) {
+        (Some(dst_end), Some(src_end)) => dst_end <= src || src_end <= dst,
+        _ => false,
+    }
+}
+
+/// Parallel host copies, adapted from AnyXboxX PR #500. The submitter waits
+/// for every piece, and each piece uses the same sparse-read fallback.
+fn copy_to_host_wide(dst: usize, src: usize, len: usize) {
+    crate::shadow::wide_each(len.div_ceil(WIDE_COPY_PIECE), move |piece| {
+        let offset = piece * WIDE_COPY_PIECE;
+        let bytes = (len - offset).min(WIDE_COPY_PIECE);
+        copy_mapped((dst + offset) as *mut u8, (src + offset) as *const u8, bytes, false);
+    });
+}
+
+#[cfg(test)]
+mod wide_copy_tests {
+    use super::{WIDE_COPY_MIN, copy_to_host_wide, disjoint_copy};
+
+    #[test]
+    fn host_copy_includes_a_short_final_piece() {
+        let src: Vec<_> = (0..WIDE_COPY_MIN + 73)
+            .map(|offset| (offset.wrapping_mul(31) ^ (offset >> 9) ^ (offset >> 21)) as u8)
+            .collect();
+        let mut dst = vec![0u8; src.len() + 2];
+        copy_to_host_wide(dst[1..].as_mut_ptr() as usize, src.as_ptr() as usize, src.len());
+        assert_eq!(&dst[1..dst.len() - 1], &src);
+        assert_eq!((dst[0], dst[dst.len() - 1]), (0, 0));
+    }
+
+    #[test]
+    fn overlapping_and_wrapping_ranges_are_excluded() {
+        assert!(disjoint_copy(0x1000, 0x2000, 0x1000));
+        assert!(!disjoint_copy(0x1000, 0x1fff, 0x1000));
+        assert!(!disjoint_copy(usize::MAX, 0x1000, 0x1000));
+    }
+}
+
 /// Copies title memory at submission. The ranges were checked against their
 /// resources when recorded, but the title may since have unmapped pages of
 /// them (tiled memory, page mappings), which read as zeros here; a title
@@ -9322,6 +9365,17 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         _ => {}
     }
     if len == 0 {
+        return;
+    }
+    // Keep title destinations on the existing path so guard handling and
+    // retries still cover the entire original range.
+    static WIDE_COPY: OnceLock<bool> = OnceLock::new();
+    if !title_dst
+        && len >= WIDE_COPY_MIN
+        && *WIDE_COPY.get_or_init(|| std::env::var_os("VICTORY_WIDE_COPY").is_some_and(|v| v == "1"))
+        && disjoint_copy(dst as usize, src as usize, len)
+    {
+        copy_to_host_wide(dst as usize, src as usize, len);
         return;
     }
     // A title destination that is not all mapped is left alone. Asking
