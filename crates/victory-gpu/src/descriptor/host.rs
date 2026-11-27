@@ -5831,7 +5831,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(word(index), 2 | victory_shader::emit::VIEW_INTEGER);
         heap.table_word(1, 8);
         assert_eq!(word(1), 0, "a title slot");
-        heap.release(index, 1);
+        heap.release(heap.id(), index, 1);
         assert_eq!(heap.dynamic(heap.dynamic), Some(4), "every dynamic slot");
         assert_eq!(word(index), 0, "taken again");
     }
