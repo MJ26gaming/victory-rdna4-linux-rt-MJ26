@@ -43,6 +43,8 @@ mod thunks;
 mod tls;
 #[cfg(windows)]
 pub mod write_sites;
+/// The title's frame rate (`VICTORY_FRAME_INTERVAL_MS`), from SlaktarnVI.
+pub mod frame_rate;
 #[cfg(windows)]
 mod windows;
 
