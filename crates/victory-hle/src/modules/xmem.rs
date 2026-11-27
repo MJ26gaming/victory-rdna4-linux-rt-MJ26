@@ -177,8 +177,12 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
-    if !at.is_null() && !placeholder {
-        victory_gpu::title_memory_allocated(at as usize, size);
+    if !at.is_null() {
+        if placeholder {
+            victory_gpu::title_placeholders_reserved(at as usize, size);
+        } else {
+            victory_gpu::title_memory_allocated(at as usize, size);
+        }
     }
     if port_on() && size >= 64 << 20 && flags & ADDRESS_32BIT != 0 {
         tracing::info!(

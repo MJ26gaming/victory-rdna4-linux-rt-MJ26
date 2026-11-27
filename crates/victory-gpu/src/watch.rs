@@ -1894,6 +1894,60 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
+fn hole_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| known_holes() && std::env::var_os("VICTORY_HOLE_SKIP").is_some_and(|v| v == "1"))
+}
+
+/// Record the placeholders created for physical-page views. Wine does not
+/// report the placeholder flag through MemoryRegionInformationEx.
+pub fn title_placeholders_reserved(at: usize, len: usize) {
+    if !hole_skip() || len == 0 {
+        return;
+    }
+    let mut g = guards();
+    let end = at.saturating_add(len);
+    forget_placeholders(&mut g.placeholders, at, end);
+    g.placeholders.insert(at, end);
+}
+
+fn forget_placeholders(ranges: &mut BTreeMap<usize, usize>, at: usize, end: usize) {
+    let overlaps: Vec<_> = ranges
+        .range(..end)
+        .filter_map(|(&start, &stop)| (stop > at).then_some((start, stop)))
+        .collect();
+    for (start, stop) in overlaps {
+        ranges.remove(&start);
+        if start < at {
+            ranges.insert(start, at);
+        }
+        if stop > end {
+            ranges.insert(end, stop);
+        }
+    }
+}
+
+fn recorded_placeholder(ranges: &BTreeMap<usize, usize>, block: usize) -> bool {
+    ranges.range(..=block * BLOCK).next_back().is_some_and(|(_, &end)| end >= (block + 1) * BLOCK)
+}
+
+#[cfg(test)]
+mod recorded_placeholder_tests {
+    use super::{BLOCK, forget_placeholders, recorded_placeholder};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn partially_released_reservation_keeps_only_the_remaining_whole_blocks() {
+        let mut ranges = BTreeMap::from([(BLOCK, 4 * BLOCK)]);
+        forget_placeholders(&mut ranges, 2 * BLOCK, 2 * BLOCK + 1);
+        assert!(recorded_placeholder(&ranges, 1));
+        assert!(!recorded_placeholder(&ranges, 2));
+        assert!(recorded_placeholder(&ranges, 3));
+        forget_placeholders(&mut ranges, BLOCK, 4 * BLOCK);
+        assert!(ranges.is_empty());
+    }
+}
+
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
@@ -1945,7 +1999,10 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 || !known_holes() {
         return;
     }
-    let g = guards();
+    let mut g = guards();
+    if hole_skip() {
+        forget_placeholders(&mut g.placeholders, at, at.saturating_add(len));
+    }
     let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.held.remove(block);
@@ -2189,6 +2246,8 @@ struct Guards {
     absent: Blocks,
     /// Of those, the ones in placeholders ([`known_holes`]).
     held: Blocks,
+    /// Placeholder reservations created by the runtime, start to exclusive end.
+    placeholders: BTreeMap<usize, usize>,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
@@ -2313,6 +2372,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: Blocks::new(),
+    placeholders: BTreeMap::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -2962,6 +3022,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         return;
     }
     let mut uncommitted_until = from;
+    let mut reserved = false;
     for block in from..to {
         // (Not one question a block of a region that is not there.)
         if block >= uncommitted_until && set(block, block + 1) {
@@ -2970,13 +3031,18 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         }
         PROTECTED.clear(block);
         if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
+            (uncommitted_until, reserved) = uncommitted_span(block);
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
         if block < uncommitted_until {
             g.absent.insert(block);
-            if known_holes() && placeholder(block) {
+            let recorded = reserved && hole_skip() && recorded_placeholder(&g.placeholders, block);
+            if recorded {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!("reserved holes tracked by the runtime (VICTORY_HOLE_SKIP=1)"));
+            }
+            if known_holes() && (recorded || placeholder(block)) {
                 g.held.insert(block);
             }
         }
@@ -2985,6 +3051,11 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
 fn uncommitted_end(block: usize) -> usize {
+    uncommitted_span(block).0
+}
+
+/// The end of the uncommitted region and whether it is reserved.
+fn uncommitted_span(block: usize) -> (usize, bool) {
     use windows_sys::Win32::System::Memory::{
         MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
@@ -2993,9 +3064,9 @@ fn uncommitted_end(block: usize) -> usize {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
-        (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
+        ((info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK, info.State == MEM_RESERVE)
     } else {
-        block
+        (block, false)
     }
 }
 
@@ -3527,6 +3598,16 @@ pub fn title_memory_freed(at: usize, len: usize) {
         forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
     let mut g = guards();
+    if hole_skip() {
+        let end = if len == 0 {
+            g.placeholders.range(..=at).next_back().map_or(at, |(_, &end)| end.max(at))
+        } else {
+            at.saturating_add(len)
+        };
+        if end > at {
+            forget_placeholders(&mut g.placeholders, at, end);
+        }
+    }
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
