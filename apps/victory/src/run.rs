@@ -194,6 +194,25 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    #[cfg(windows)]
+    if execute
+        && exe_name.eq_ignore_ascii_case("game_scarlett_master.exe")
+        && victory_hle::port_descriptors::on()
+    {
+        use victory_loader::descriptor_sites::{Hooked, SITES, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and no title code has run.
+        let done = unsafe {
+            apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES)
+        };
+        let patched = done.iter().filter(|&&result| result == Hooked::Done).count();
+        victory_hle::port_descriptors::hooked(image.base(), size, patched, SITES.len());
+        println!(
+            "renderer port 2: patched {patched}/{} descriptor store sites ({})",
+            SITES.len(),
+            if patched == SITES.len() { "marking available" } else { "using the page scan" },
+        );
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

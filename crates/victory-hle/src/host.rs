@@ -86,6 +86,10 @@ impl HostPolicy {
             if ours != address {
                 return Some(ours);
             }
+            let marks = victory_gpu::port_descriptors::import(name.as_bytes(), address);
+            if marks != address {
+                return Some(marks);
+            }
             // With `VICTORY_TITLE_TIME`, what threads wait with is timed.
             let timed = victory_gpu::titletime::import(name, address);
             if timed != address {

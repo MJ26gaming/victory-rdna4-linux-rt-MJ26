@@ -8189,6 +8189,9 @@ impl HostList {
                     }
                     let started = std::time::Instant::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    if crate::port_descriptors::mark_written(dst, len) {
+                        crate::port_journal::prep_wrote();
+                    }
                     (started, len)
                 }
                 Step::Placed(p) => {
@@ -8230,6 +8233,9 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        if crate::port_descriptors::request_check() {
+                            crate::port_journal::prep_wrote_floor();
+                        }
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -9190,12 +9196,18 @@ impl Batch {
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                if crate::port_descriptors::mark_written(dst, len) {
+                    crate::port_journal::prep_wrote();
+                }
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
                 for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    if crate::port_descriptors::mark_written(dst, len) {
+                        crate::port_journal::prep_wrote();
+                    }
                 }
             });
         }

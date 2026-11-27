@@ -158,7 +158,14 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        let resolved = host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        #[cfg(windows)]
+        if victory_gpu::port_descriptors::on() && !resolved.is_null() && (name as usize) >= 0x1_0000 {
+            // SAFETY: a named lookup uses the same C string passed to the host.
+            let symbol = unsafe { CStr::from_ptr(name.cast()) };
+            return victory_gpu::port_descriptors::import(symbol.to_bytes(), resolved as usize) as *mut c_void;
+        }
+        return resolved;
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {

@@ -78,8 +78,14 @@ static PREP_FLOOR: AtomicU64 = AtomicU64::new(0);
 /// for a round begun after now. (Whether the switch is on or not: it may
 /// change in an A/B run.)
 pub(crate) fn prep_wrote() {
-    PREP_FLOOR.fetch_max(crate::descriptor::round_mark(), Relaxed);
+    prep_wrote_floor();
     STATS[PREP_WRITES].fetch_add(1, Relaxed);
+}
+
+/// A marked write is published after the copy. Advance the floor again so
+/// a background round that began during the copy cannot satisfy it.
+pub(crate) fn prep_wrote_floor() {
+    PREP_FLOOR.fetch_max(crate::descriptor::round_mark(), Relaxed);
 }
 
 /// The round the submission about to be prepared needs ([`mark`], at least

@@ -123,12 +123,16 @@ const A_STORE: u32 = 8;
 
 unsafe extern "system-unwind" fn copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: the title's copy, as it asked for it, by the function it asked.
-    unsafe { copied(to, from, n, REAL[0].load(Relaxed)) }
+    let result = unsafe { copied(to, from, n, REAL[0].load(Relaxed)) };
+    crate::port_descriptors::mark_copied_range(to, n);
+    result
 }
 
 unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: as above.
-    unsafe { copied(to, from, n, REAL[1].load(Relaxed)) }
+    let result = unsafe { copied(to, from, n, REAL[1].load(Relaxed)) };
+    crate::port_descriptors::mark_copied_range(to, n);
+    result
 }
 
 /// # Safety
