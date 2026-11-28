@@ -3908,9 +3908,10 @@ impl RelayBack {
             land::count(land::stat::JOBS, jobs.len() as u64);
             written.extend(put.iter().map(|p| p.load(Ordering::Relaxed)));
         } else {
-            let (mut now, mut title) = (Vec::new(), Vec::new());
+            let mut now = Vec::new();
+            let mut title = crate::shadow::PageScratch::copy_back(|| found.iter().any(|pieces| !pieces.is_empty()));
             for ((shadow, ..), found) in self.work.iter().zip(found) {
-                let merge = |(at, n)| shadow.relay_merge(at, n, &mut now, &mut title) as u64;
+                let merge = |(at, n)| shadow.relay_merge(at, n, &mut now, &mut title.bytes) as u64;
                 written.push(found.into_iter().map(merge).sum());
             }
         }

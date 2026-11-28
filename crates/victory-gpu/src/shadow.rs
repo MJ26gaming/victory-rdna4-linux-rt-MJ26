@@ -1687,6 +1687,51 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 
 // One sample per batch and runner, rather than timing every small job.
 static WIDE_EACH_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static PAGE_SCRATCH_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+thread_local! {
+    static SPARE_PAGE: std::cell::Cell<Option<Vec<u8>>> = const { std::cell::Cell::new(None) };
+}
+
+fn spare_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARE_PAGES").is_some_and(|v| v == "1"))
+}
+
+/// Title-read scratch for a copy-back range or relay batch. The spare slot is empty
+/// while the buffer is in use, so nested work can only take another buffer.
+/// The snapshot and the flights never hold this scratch.
+pub(crate) struct PageScratch {
+    pub(crate) bytes: Vec<u8>,
+    cache: bool,
+}
+
+impl PageScratch {
+    pub(crate) fn copy_back(has_pieces: impl FnOnce() -> bool) -> Self {
+        Self::take(spare_pages() && has_pieces())
+    }
+
+    fn take(cache: bool) -> Self {
+        if !cache {
+            return Self { bytes: Vec::new(), cache };
+        }
+        let spare = SPARE_PAGE.take();
+        if copy_stats() {
+            PAGE_SCRATCH_STATS[usize::from(spare.is_none())].fetch_add(1, Ordering::Relaxed);
+        }
+        let bytes = spare.unwrap_or_else(|| Vec::with_capacity(PAGE));
+        Self { bytes, cache }
+    }
+}
+
+impl Drop for PageScratch {
+    fn drop(&mut self) {
+        if self.cache && self.bytes.capacity() <= PAGE {
+            self.bytes.clear();
+            SPARE_PAGE.set(Some(std::mem::take(&mut self.bytes)));
+        }
+    }
+}
 
 fn copy_stats() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1699,9 +1744,11 @@ pub(crate) fn wide_each_line(frames: f64) {
     }
     let [batches, wall, caller, caller_items, other, other_items] =
         WIDE_EACH_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    let [scratch_reused, scratch_fresh] =
+        PAGE_SCRATCH_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
     let ms = |ns| ns / 1e6;
     tracing::info!(
-        "wide_each per frame: {batches:.0} batches, {:.2} ms elapsed; caller {:.0} items in {:.2} ms, other threads {:.0} items in {:.2} ms summed",
+        "wide_each per frame: {batches:.0} batches, {:.2} ms elapsed; caller {:.0} items in {:.2} ms, other threads {:.0} items in {:.2} ms summed; spare page scratch {scratch_reused:.2} reused, {scratch_fresh:.2} fresh",
         ms(wall), caller_items, ms(caller), other_items, ms(other),
     );
 }
@@ -2548,7 +2595,76 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
+    use super::{PAGE, PIECE, PageScratch, SPARE_PAGE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
+
+    #[test]
+    fn spare_page_is_reused_after_return() {
+        let mut first = PageScratch::take(true);
+        first.bytes.extend_from_slice(&[1, 2, 3]);
+        let address = first.bytes.as_ptr();
+        drop(first);
+        let next = PageScratch::take(true);
+        assert_eq!(next.bytes.as_ptr(), address);
+        assert!(next.bytes.is_empty());
+    }
+
+    #[test]
+    fn spare_page_is_exclusive_while_held_and_keeps_only_one() {
+        let mut first = PageScratch::take(true);
+        first.bytes.push(42);
+        let mut nested = PageScratch::take(true);
+        nested.bytes.push(7);
+        assert_ne!(first.bytes.as_ptr(), nested.bytes.as_ptr());
+        assert_eq!(first.bytes, [42]);
+        drop(nested);
+        let nested_again = PageScratch::take(true);
+        assert_ne!(first.bytes.as_ptr(), nested_again.bytes.as_ptr());
+        drop(nested_again);
+        let address = first.bytes.as_ptr();
+        drop(first);
+        let last_returned = PageScratch::take(true);
+        assert_eq!(last_returned.bytes.as_ptr(), address);
+        assert!(SPARE_PAGE.take().is_none());
+        assert_eq!(last_returned.bytes.capacity(), PAGE);
+    }
+
+    #[test]
+    fn spare_page_does_not_keep_oversized_or_disabled_scratch() {
+        assert!(SPARE_PAGE.take().is_none());
+        let mut oversized = PageScratch::take(true);
+        oversized.bytes.resize(PAGE + 1, 0);
+        drop(oversized);
+        assert!(SPARE_PAGE.take().is_none());
+
+        let mut disabled = PageScratch::take(false);
+        assert_eq!(disabled.bytes.capacity(), 0);
+        disabled.bytes.push(1);
+        drop(disabled);
+        assert!(SPARE_PAGE.take().is_none());
+    }
+
+    #[test]
+    fn copy_back_preserves_title_writes_with_or_without_spare_pages() {
+        use super::Shadow;
+
+        let mut title = [10u8; 32];
+        let mut host = title;
+        let address = title.as_mut_ptr() as usize;
+        let shadow = Shadow::unbacked(address as u64, host.as_mut_ptr(), title.len() as u64, false);
+        for (gpu_byte, title_byte, value) in [(4, 8, 20), (12, 16, 30)] {
+            *shadow.before.lock().unwrap() = Some(host.to_vec());
+            host[gpu_byte] = value;
+            title[title_byte] = value + 1;
+            // Keep the title-only write inside the stretch read by copy-back.
+            host[title_byte + 1] = value;
+            shadow.copy_back_with(address, title.len(), Some(vec![(0, title.len())]));
+            assert_eq!(title[gpu_byte], value);
+            assert_eq!(title[title_byte], value + 1);
+            assert_eq!(title[title_byte + 1], value);
+            assert_eq!(host, title);
+        }
+        assert_eq!(SPARE_PAGE.take().is_some(), super::spare_pages());
+    }
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -3523,14 +3639,16 @@ impl Shadow {
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            let mut scratch = PageScratch::copy_back(|| !differing.is_empty());
+            let title = &mut scratch.bytes;
+            let (mut mask, mut runs) = (Vec::new(), Vec::new());
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
+                let Some((first, n)) = back_piece(host, old, title, &mut mask, &mut runs, read) else {
                     continue;
                 };
                 // Title memory as read, beside it with the card's bytes put
