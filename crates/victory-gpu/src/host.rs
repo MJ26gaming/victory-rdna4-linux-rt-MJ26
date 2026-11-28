@@ -3297,6 +3297,14 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
 }
 
+/// Placed shadows read title memory directly. Keep their recorded steps
+/// (and the lifetime they carry), but omit them from refresh worklists.
+fn omit_placed_refresh(shadow: &crate::shadow::Shadow) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    shadow.in_place()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_PLACED_REFRESH").is_some_and(|v| v == "1"))
+}
+
 /// With flights in the air, after the submission's write-watch asking:
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
@@ -3312,7 +3320,9 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
+            if let Step::Refresh(shadow, address, len) = step
+                && !omit_placed_refresh(shadow)
+            {
                 let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
                     shadow.writes_pending().then(|| {
                         spans.push((shadow.clone(), *address, *address + *len));
@@ -8216,6 +8226,9 @@ impl HostList {
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {
+                    if omit_placed_refresh(shadow) {
+                        continue;
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         refreshes += 1;
@@ -8635,6 +8648,9 @@ fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut refreshed: ByCopy<()> = ByCopy::default();
     let touches = steps.iter().filter_map(|step| match step {
         Step::Refresh(shadow, from, len) => {
+            if omit_placed_refresh(shadow) {
+                return None;
+            }
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if refreshed.insert(key, ()).is_none() {
                 shadows.push((key, shadow.clone()));
@@ -9048,6 +9064,9 @@ impl Batch {
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
+                        if omit_placed_refresh(shadow) {
+                            continue;
+                        }
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         if key != last {
                             copies.entry(key).or_insert_with(|| shadow.clone());
@@ -9151,6 +9170,9 @@ impl Batch {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
                     Step::Refresh(shadow, at, len) => {
+                        if omit_placed_refresh(shadow) {
+                            continue;
+                        }
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         copies.entry(key).or_insert_with(|| shadow.clone());
                         Touch::Refresh(key, *at, *at + *len)

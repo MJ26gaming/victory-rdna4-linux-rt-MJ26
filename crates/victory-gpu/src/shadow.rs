@@ -3059,6 +3059,20 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
 
 type RefreshRun = (usize, usize, bool);
 
+fn split_refresh_runs(runs: &[RefreshRun], bytes: usize, part: usize, out: &mut Vec<RefreshRun>) {
+    out.clear();
+    out.reserve(bytes / part + runs.len());
+    for &(from, to, known) in runs {
+        let mut at = from;
+        while at < to {
+            // Boundaries fall on whole pages even when the source starts mid-page.
+            let next = ((at / PAGE) * PAGE + part).min(to);
+            out.push((at, next, known));
+            at = next;
+        }
+    }
+}
+
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
@@ -3131,7 +3145,34 @@ mod landing_tests {
 
 #[cfg(test)]
 mod parts_tests {
-    use super::{PAGE, Shadow, cut_by_parts};
+    use super::{PAGE, Shadow, cut_by_parts, split_refresh_runs};
+
+    #[test]
+    fn split_refresh_runs_keep_edges_gaps_and_known_flags() {
+        let runs = [(PAGE + 7, 7 * PAGE + 9, true), (8 * PAGE, 9 * PAGE - 3, false)];
+        let bytes = runs.iter().map(|&(from, to, _)| to - from).sum();
+        let mut out = vec![(0, 1, false)];
+        split_refresh_runs(&runs, bytes, 2 * PAGE, &mut out);
+        assert_eq!(
+            out,
+            [
+                (PAGE + 7, 3 * PAGE, true),
+                (3 * PAGE, 5 * PAGE, true),
+                (5 * PAGE, 7 * PAGE, true),
+                (7 * PAGE, 7 * PAGE + 9, true),
+                (8 * PAGE, 9 * PAGE - 3, false),
+            ],
+        );
+        split_refresh_runs(&runs, bytes, 4 * PAGE, &mut out);
+        assert_eq!(
+            out,
+            [
+                (PAGE + 7, 5 * PAGE, true),
+                (5 * PAGE, 7 * PAGE + 9, true),
+                (8 * PAGE, 9 * PAGE - 3, false),
+            ],
+        );
+    }
 
     #[test]
     fn refresh_runs_copy_the_same_disjoint_ranges_on_repeated_batches() {
@@ -4434,41 +4475,29 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: &[RefreshRun]) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        static FINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fine = *FINE.get_or_init(|| std::env::var_os("VICTORY_FINE_TAKE").is_some_and(|v| v == "1"));
+        let (long, part) = if fine { (256 << 10, 128 << 10) } else { (1 << 20, 256 << 10) };
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < long || !crate::watch::light() {
             for &(from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
-        let split = |parts: &mut Vec<RefreshRun>| {
-            parts.clear();
-            parts.reserve(bytes / PART + runs.len());
-            for &(from, to, known) in runs {
-                let mut at = from;
-                while at < to {
-                    // Whole pages to a part.
-                    let next = ((at / PAGE) * PAGE + PART).min(to);
-                    parts.push((at, next, known));
-                    at = next;
-                }
-            }
-        };
         if refresh_scratch::enabled() {
             thread_local! {
                 static JOBS: std::cell::Cell<Option<Arc<Vec<RefreshRun>>>> = const { std::cell::Cell::new(None) };
             }
             JOBS.with(|slot| {
                 let mut parts = slot.take().unwrap_or_default();
-                split(Arc::make_mut(&mut parts));
+                split_refresh_runs(runs, bytes, part, Arc::make_mut(&mut parts));
                 self.take_wide(parts.clone());
                 slot.set(Some(parts));
             });
         } else {
             let mut parts = Vec::new();
-            split(&mut parts);
+            split_refresh_runs(runs, bytes, part, &mut parts);
             self.take_wide(parts);
         }
         bytes

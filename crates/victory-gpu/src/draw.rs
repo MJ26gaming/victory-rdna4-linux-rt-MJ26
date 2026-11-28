@@ -1577,16 +1577,29 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+            let heaps = self
                 .heaps
                 .iter()
                 .filter(|&&h| h != 0)
                 .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
+                .map(|h| Some(h.heap.clone()));
+            let mut inline;
+            let allocated;
+            let heaps = if inline_tables() {
+                inline = [None, None];
+                let mut count = 0;
+                for heap in heaps {
+                    inline[count] = heap;
+                    count += 1;
+                }
+                &inline[..count]
+            } else {
+                allocated = heaps.collect::<Vec<_>>();
+                allocated.as_slice()
+            };
             heaps.iter().flatten().for_each(|h| list.keep(h));
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
+            unsafe { l.SetDescriptorHeaps(heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -3451,7 +3464,7 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = indexed
+            let selected = indexed
                 .iter()
                 .filter(|index| index.table_slot == slot)
                 .map(|index| {
@@ -3463,19 +3476,25 @@ impl State {
                     );
                     // The shader adds i32 byte offsets and shifts by 5.
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
-            // The descriptors the shader moves halves through are made too,
-            // and the table reaches them: they may lie past the range starts
-            // the entries give (a range of several views names only its
-            // first; review on #927).
-            selected.extend(
-                half.iter()
-                    .filter(|&&(s, _)| s == slot)
-                    .map(|&(_, at)| at / 8),
-            );
-            selected.sort_unstable();
-            selected.dedup();
+                });
+            // The table also reaches the descriptors used for half views,
+            // which may be past the range starts that the entries give.
+            let halves = half.iter().filter(|&&(s, _)| s == slot).map(|&(_, at)| at / 8);
+            let mut inline;
+            let mut allocated;
+            let selected = if inline_tables() {
+                inline = Few::<u32, 16>::default();
+                selected.chain(halves).for_each(|k| inline.push(k));
+                inline.sort_unstable();
+                inline.dedup();
+                &inline[..]
+            } else {
+                allocated = selected.collect::<Vec<_>>();
+                allocated.extend(halves);
+                allocated.sort_unstable();
+                allocated.dedup();
+                allocated.as_slice()
+            };
             let n = entries()
                 .map(|u| u.table_offset_dwords / 8)
                 .chain(selected.last().copied())
@@ -3527,7 +3546,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected {
                     if entries().any(|u| u.table_offset_dwords / 8 == k) {
                         continue;
                     }
@@ -4353,6 +4372,11 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     }
 }
 
+fn inline_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INLINE_TABLES").is_some_and(|v| v == "1"))
+}
+
 /// A few things, up to `N` of them without memory of the heap: what a draw's
 /// tables are gone through with, some six lists a stage.
 pub(crate) struct Few<T, const N: usize> {
@@ -4378,6 +4402,24 @@ impl<T: Copy, const N: usize> Few<T, N> {
                 self.many.extend_from_slice(&self.few);
             }
             self.many.push(what);
+        }
+    }
+
+    fn dedup(&mut self)
+    where
+        T: PartialEq,
+    {
+        if !self.many.is_empty() {
+            self.many.dedup();
+        } else {
+            let mut unique = 0;
+            for i in 0..self.len {
+                if unique == 0 || self.few[unique - 1] != self.few[i] {
+                    self.few[unique] = self.few[i];
+                    unique += 1;
+                }
+            }
+            self.len = unique;
         }
     }
 }
@@ -4773,6 +4815,20 @@ mod record_hash_tests {
             assert_eq!(few.to_vec(), (0..n).map(|i| n - i).collect::<Vec<_>>());
             few.sort_unstable();
             assert_eq!(few.to_vec(), (1..=n).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn inline_and_spilled_selections_dedup_like_vec() {
+        for input in [&[][..], &[3], &[3, 1, 1, 3], &[4, 2, 3, 3, 4, 1], &[2, 2, 2, 2, 2]] {
+            let mut selected = Few::<u32, 4>::default();
+            input.iter().for_each(|&entry| selected.push(entry));
+            selected.sort_unstable();
+            selected.dedup();
+            let mut expected = input.to_vec();
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(&selected[..], expected.as_slice());
         }
     }
 
