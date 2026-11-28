@@ -9536,37 +9536,42 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
     dst.fill(0);
     let (start, len) = (src as usize, dst.len());
-    let mut got = 0;
-    let mut runs = crate::inplace::shown_runs(start, len);
-    if runs.is_empty() {
-        runs.push((start, len));
+    thread_local! {
+        static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    for (at, n) in runs {
-        let piece = &mut dst[at - start..at - start + n];
-        if read_into(at as *const u8, piece) {
-            got += n;
-            continue;
+    crate::refresh_scratch::with(&RUNS, |runs| {
+        let mut got = 0;
+        crate::inplace::shown_runs_into(start, len, runs);
+        if runs.is_empty() {
+            runs.push((start, len));
         }
-        // (What failed may have written its first pages.)
-        piece.fill(0);
-        for_pieces(at, n, 64 << 10, |from, n| {
-            let piece = &mut dst[from - start..from - start + n];
-            if read_into(from as *const u8, piece) {
+        for &(at, n) in runs.iter() {
+            let piece = &mut dst[at - start..at - start + n];
+            if read_into(at as *const u8, piece) {
                 got += n;
-                return;
+                continue;
             }
+            // (What failed may have written its first pages.)
             piece.fill(0);
-            for_pieces(from, n, 4 << 10, |from, n| {
+            for_pieces(at, n, 64 << 10, |from, n| {
                 let piece = &mut dst[from - start..from - start + n];
                 if read_into(from as *const u8, piece) {
                     got += n;
-                } else {
-                    piece.fill(0);
+                    return;
                 }
+                piece.fill(0);
+                for_pieces(from, n, 4 << 10, |from, n| {
+                    let piece = &mut dst[from - start..from - start + n];
+                    if read_into(from as *const u8, piece) {
+                        got += n;
+                    } else {
+                        piece.fill(0);
+                    }
+                });
             });
-        });
-    }
-    got
+        }
+        got
+    })
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not

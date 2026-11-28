@@ -400,10 +400,19 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 /// addresses too, in address order, each with those; not the ones it shows
 /// in very many views (`crate::watch::MANY_VIEWS`).
 pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
-    let v = views();
     let mut out = Vec::new();
+    each_shown_elsewhere(start, end, |page, shown| {
+        out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+    });
+    out
+}
+
+/// The same traversal while the view table is held. Consumers only snapshot
+/// the aliases here and act on them after this function releases the lock.
+pub(crate) fn each_shown_elsewhere(start: usize, end: usize, mut save: impl FnMut(usize, &[usize])) {
+    let v = views();
     if start >= end || v.pages_twice == 0 {
-        return out;
+        return;
     }
     let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
     for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
@@ -413,11 +422,10 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
                 continue;
             };
             if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
-                out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
+                save(page, shown);
             }
         }
     }
-    out
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
@@ -491,12 +499,11 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
 /// What of `[at, at + len)` views of physical pages show, in order, pieces
 /// that touch as one: (address, bytes). Empty: nothing, or memory of another
 /// kind.
-pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
+pub(crate) fn shown_runs_into(at: usize, len: usize, runs: &mut Vec<(usize, usize)>) {
     let end = at.saturating_add(len);
     let v = views();
     let first = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
-    let mut runs: Vec<(usize, usize)> = Vec::new();
     for (&base, view) in first.into_iter().chain(rest) {
         let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
         if from >= to {
@@ -507,7 +514,6 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
             _ => runs.push((from, to - from)),
         }
     }
-    runs
 }
 
 /// How the views cover `[at, at + len)`.
@@ -1343,7 +1349,11 @@ pub(crate) mod tests {
         assert_eq!(shown(2 * K64, 2 * K64), None);
         assert_eq!(shown(6 * K64, 2 * K64), None);
         // The same as runs: views that touch are one, cut to the range.
-        let runs = |from: usize, len: usize| super::shown_runs(at + from, len);
+        let runs = |from: usize, len: usize| {
+            let mut runs = Vec::new();
+            super::shown_runs_into(at + from, len, &mut runs);
+            runs
+        };
         assert_eq!(runs(0, 8 * K64), vec![(at, 2 * K64), (at + 4 * K64, 2 * K64)]);
         assert_eq!(runs(100, K64), vec![(at + 100, K64)]);
         assert_eq!(runs(5 * K64 + 1, 10), vec![(at + 5 * K64 + 1, 10)]);

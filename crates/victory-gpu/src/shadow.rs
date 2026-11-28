@@ -15,6 +15,7 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
+use crate::refresh_scratch;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -669,7 +670,11 @@ fn card_dirty_from(sent_as: u64, listed: bool) -> Vec<(Arc<Shadow>, Vec<(usize, 
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let ranges = if refresh_scratch::enabled() {
+                    take_joined(&mut dirty)
+                } else {
+                    joined(std::mem::take(&mut *dirty))
+                };
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -681,13 +686,25 @@ fn card_dirty_from(sent_as: u64, listed: bool) -> Vec<(Arc<Shadow>, Vec<(usize, 
     };
     if listed && !TOUCHED_ALL.load(Ordering::Acquire) {
         // (A copy that goes up after this is on the next list.)
-        let list = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
-        for shadow in list.iter().filter_map(std::sync::Weak::upgrade) {
-            let ranges = take(&shadow);
-            if !ranges.is_empty() {
-                out.push((shadow, ranges));
-            }
+        thread_local! {
+            static LIST: std::cell::RefCell<Vec<std::sync::Weak<Shadow>>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        refresh_scratch::with(&LIST, |list| {
+            {
+                let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+                if refresh_scratch::enabled() {
+                    list.append(&mut touched);
+                } else {
+                    *list = std::mem::take(&mut *touched);
+                }
+            }
+            for shadow in list.drain(..).filter_map(|weak| weak.upgrade()) {
+                let ranges = take(&shadow);
+                if !ranges.is_empty() {
+                    out.push((shadow, ranges));
+                }
+            }
+        });
         // As the look at every copy gives them: by address.
         out.sort_by_key(|(shadow, _)| shadow.start);
         // The copies that are gone leave the list of all now and then.
@@ -815,11 +832,16 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    take_joined(&mut ranges)
+}
+
+/// Join and take the ranges while keeping their producer's capacity.
+fn take_joined(ranges: &mut Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
+    for (from, to) in ranges.drain(..) {
         match out.last_mut() {
             Some(last) if from <= last.1 => last.1 = last.1.max(to),
             _ => out.push((from, to)),
@@ -2174,10 +2196,13 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    byte_differences(now, was).collect()
+}
+
+fn byte_differences<'a>(now: &'a [u8], was: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut i = 0;
-    while i < n {
+    std::iter::from_fn(move || {
         // Equal bytes, many at a time while they last (a page looked at
         // under a flight's writes hardly ever differs at all).
         while i + 512 <= n && now[i..i + 512] == was[i..i + 512] {
@@ -2190,15 +2215,14 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             i += 1;
         }
         if i >= n {
-            break;
+            return None;
         }
         let first = i;
         while i < n && now[i] != was[i] {
             i += 1;
         }
-        runs.push((first, i - first));
-    }
-    runs
+        Some((first, i - first))
+    })
 }
 
 /// The kernel's page.
@@ -2439,8 +2463,13 @@ pub(crate) static PUT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// `title`, as (offset, bytes) in order, joined where at most `gap` bytes
 /// lie between.
 fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (from, n) in changed_runs(merged, title) {
+    let mut runs = Vec::new();
+    dword_runs_into(at, title, merged, gap, &mut runs);
+    runs
+}
+
+fn dword_runs_into(at: usize, title: &[u8], merged: &[u8], gap: usize, runs: &mut Vec<(usize, usize)>) {
+    for (from, n) in byte_differences(merged, title) {
         // Shaders write dwords: the whole of each.
         let lo = ((at + from) & !3).max(at) - at;
         let hi = ((at + from + n + 3) & !3).min(at + title.len()) - at;
@@ -2449,7 +2478,6 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
             _ => runs.push((lo, hi - lo)),
         }
     }
-    runs
 }
 
 /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
@@ -3029,17 +3057,16 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
         .collect()
 }
 
+type RefreshRun = (usize, usize, bool);
+
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
-fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
+fn cut_by_parts(runs: &[RefreshRun], pages: &[(usize, u64)], parts: &[u16], out: &mut Vec<RefreshRun>) {
     const PART: usize = PAGE / 16;
-    if parts.iter().all(|&p| p == u16::MAX) {
-        return runs;
-    }
-    let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + pages.len());
+    out.reserve(runs.len() + pages.len());
     let mut pages = pages.iter().zip(parts).peekable();
-    for (from, to, known) in runs {
+    for &(from, to, known) in runs {
         if !known {
             out.push((from, to, known));
             continue;
@@ -3057,7 +3084,6 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             }
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -3105,7 +3131,26 @@ mod landing_tests {
 
 #[cfg(test)]
 mod parts_tests {
-    use super::{PAGE, by_parts};
+    use super::{PAGE, Shadow, cut_by_parts};
+
+    #[test]
+    fn refresh_runs_copy_the_same_disjoint_ranges_on_repeated_batches() {
+        let title: Vec<u8> = (0..24 * PAGE).map(|i| (i ^ (i >> 9)) as u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut side = vec![0; title.len()];
+        let shadow = Shadow::unbacked(start as u64, side.as_mut_ptr(), side.len() as u64, false);
+        let ranges = [(9, 19 * PAGE + 5), (20 * PAGE, title.len() - 7)];
+        let runs = ranges.map(|(a, b)| (start + a, start + b, false));
+        let mut expected = vec![0; title.len()];
+        for (a, b) in ranges {
+            expected[a..b].copy_from_slice(&title[a..b]);
+        }
+        for _ in 0..2 {
+            side.fill(0);
+            assert_eq!(shadow.take_all(&runs), ranges.iter().map(|(a, b)| b - a).sum());
+            assert_eq!(side, expected);
+        }
+    }
 
     #[test]
     fn runs_are_cut_to_the_parts_written() {
@@ -3119,9 +3164,10 @@ mod parts_tests {
             (at(14, 0), at(14, 9) + 7, true),
         ];
         let pages = [(10, 5), (11, 5), (14, 6)];
-        assert_eq!(by_parts(runs.clone(), &pages, &[u16::MAX; 3]), runs);
+        let mut cut = Vec::new();
+        cut_by_parts(&runs, &pages, &[0b1000_0000_0000_0011, 0b11, 0b10_0000_0000], &mut cut);
         assert_eq!(
-            by_parts(runs, &pages, &[0b1000_0000_0000_0011, 0b11, 0b10_0000_0000]),
+            cut,
             [
                 (at(10, 1) + 100, at(10, 2), true),
                 (at(10, 15), at(11, 2), true),
@@ -4137,21 +4183,22 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
+        thread_local! {
+            static BUSY: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        refresh_scratch::with(&BUSY, |busy| {
+            busy.extend(
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .copied()
+                    .filter(|&(a, e)| a < to && e > from),
+            );
+            // Copy the gaps around ranges shaders are writing.
             busy.sort_unstable();
             let (mut at, mut bytes) = (from, 0);
-            for (a, e) in busy {
+            for &(a, e) in busy.iter() {
                 if a > at {
                     bytes += self.update_free(at, a);
                 }
@@ -4160,9 +4207,8 @@ impl Shadow {
             if at < to {
                 bytes += self.update_free(at, to);
             }
-            return bytes;
-        }
-        self.update_free(from, to)
+            bytes
+        })
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -4206,11 +4252,12 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            if let Some(copied) = crate::watch::with_writes(from, to, true, |answer| {
+                let (now, written) = answer?;
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = self.copy_stale(from, to, now, written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4218,6 +4265,8 @@ impl Shadow {
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                 }
+                Some(copied)
+            }) {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
@@ -4293,6 +4342,19 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        thread_local! {
+            static RUNS: std::cell::RefCell<Vec<RefreshRun>> = const { std::cell::RefCell::new(Vec::new()) };
+            static AGAIN: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        refresh_scratch::with(&RUNS, |runs| {
+            refresh_scratch::with(&AGAIN, |again| self.copy_stale_into(from, to, now, written, runs, again))
+        })
+    }
+
+    fn copy_stale_into(
+        &self, from: usize, to: usize, now: u64, written: &[(usize, u64)],
+        runs: &mut Vec<RefreshRun>, again_at: &mut Vec<(usize, u64)>,
+    ) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
@@ -4302,9 +4364,8 @@ impl Shadow {
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
+        let mut run = None::<(usize, bool)>;
         // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -4343,8 +4404,21 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        let bytes = self.take_all(runs);
+        thread_local! {
+            static PARTS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+            static CUT: std::cell::RefCell<Vec<RefreshRun>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let bytes = refresh_scratch::with(&PARTS, |parts| {
+            crate::watch::parts_written_into(again_at, parts);
+            if parts.iter().all(|&p| p == u16::MAX) {
+                self.take_all(runs)
+            } else {
+                refresh_scratch::with(&CUT, |cut| {
+                    cut_by_parts(runs, again_at, parts, cut);
+                    self.take_all(cut)
+                })
+            }
+        });
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -4359,35 +4433,56 @@ impl Shadow {
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
-    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+    fn take_all(&self, runs: &[RefreshRun]) -> usize {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
-            for (from, to, known) in runs {
+            for &(from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
-        for (from, to, known) in runs {
-            let mut at = from;
-            while at < to {
-                // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
-                parts.push((at, next, known));
-                at = next;
+        let split = |parts: &mut Vec<RefreshRun>| {
+            parts.clear();
+            parts.reserve(bytes / PART + runs.len());
+            for &(from, to, known) in runs {
+                let mut at = from;
+                while at < to {
+                    // Whole pages to a part.
+                    let next = ((at / PAGE) * PAGE + PART).min(to);
+                    parts.push((at, next, known));
+                    at = next;
+                }
             }
+        };
+        if refresh_scratch::enabled() {
+            thread_local! {
+                static JOBS: std::cell::Cell<Option<Arc<Vec<RefreshRun>>>> = const { std::cell::Cell::new(None) };
+            }
+            JOBS.with(|slot| {
+                let mut parts = slot.take().unwrap_or_default();
+                split(Arc::make_mut(&mut parts));
+                self.take_wide(parts.clone());
+                slot.set(Some(parts));
+            });
+        } else {
+            let mut parts = Vec::new();
+            split(&mut parts);
+            self.take_wide(parts);
         }
+        bytes
+    }
+
+    fn take_wide(&self, parts: impl std::borrow::Borrow<Vec<RefreshRun>> + Send + Sync + 'static) {
         let this = std::ptr::from_ref(self) as usize;
-        wide_each(parts.len(), move |i| {
-            // SAFETY: `wide_each` returns when every part is done, before
-            // the borrow of `self` ends. The parts lie apart.
+        wide_each(parts.borrow().len(), move |i| {
+            // SAFETY: wide_each returns before the borrow of self ends.
+            // The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
-            let (from, to, known) = parts[i];
+            let (from, to, known) = parts.borrow()[i];
             this.take(from, to, known);
         });
-        bytes
     }
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
@@ -4416,53 +4511,57 @@ impl Shadow {
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
         // Runs of pages noted, and not noted (any more).
-        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
-        {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-            let mut at = from;
-            while at < to {
-                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
-                // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
-                }
-                match runs.last_mut() {
-                    Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
-                    _ => runs.push((at, next, noted)),
-                }
-                at = next;
-            }
+        thread_local! {
+            static RUNS: std::cell::RefCell<Vec<RefreshRun>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        TITLE.with_borrow_mut(|title| {
-            for (from, to, noted) in runs {
-                if !noted {
-                    self.copy(from, to);
-                    continue;
-                }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+        refresh_scratch::with(&RUNS, |runs| {
+            {
+                let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
-                    // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there: no shader's range
-                    // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
-                    } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                        held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                    let page = at / KERNEL_PAGE - first;
+                    let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                    // (A page looked at in part is looked at again.)
+                    if noted && next - at == KERNEL_PAGE {
+                        bits[page / 64] &= !(1 << (page % 64));
+                    }
+                    match runs.last_mut() {
+                        Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
+                        _ => runs.push((at, next, noted)),
                     }
                     at = next;
                 }
             }
+            TITLE.with_borrow_mut(|title| {
+                for &(from, to, noted) in runs.iter() {
+                    if !noted {
+                        self.copy(from, to);
+                        continue;
+                    }
+                    title.resize(to - from, 0);
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                    let mut at = from;
+                    while at < to {
+                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                        let title = &title[at - from..next - from];
+                        // SAFETY: inside the mapping of the copy's CPU side, which
+                        // nothing else reads or writes there: no shader's range
+                        // holds it, and the parts of a refresh lie apart.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                        if title == held {
+                            ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        } else {
+                            ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                            held.copy_from_slice(title);
+                            self.changed(at - start, next - start);
+                            self.card_changed(at - start, next - start);
+                        }
+                        at = next;
+                    }
+                }
+            });
         });
         to - from
     }
@@ -4496,21 +4595,30 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                thread_local! {
+                    static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
-                if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
-                }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
-                if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
-                }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                refresh_scratch::with(&RUNS, |runs| {
+                    if whole {
+                        runs.push((0, n));
+                    } else {
+                        dword_runs_into(at, held, title, 0, runs);
+                    }
+                    for &(a, len) in runs.iter() {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                        self.changed(at - start + a, at - start + a + len);
+                    }
+                    self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                    if let Some(was) = was {
+                        crate::host::upcheck::note(self.id, at - start, &was, held);
+                    }
+                    SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                    if runs.is_empty() {
+                        SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                    SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                });
                 at += n;
             }
         });
@@ -4900,6 +5008,8 @@ mod touched_tests {
         copies[1].resend(0x100, 0x200);
         copies[1].resend(0x1000, 0x1800);
         assert_eq!(of(&mine, true), [(1, vec![(0x100, 0x200), (0x1000, 0x1800)])]);
+        let retained = copies[1].card.as_ref().unwrap().dirty.lock().unwrap().capacity();
+        assert_eq!(retained >= 2, crate::refresh_scratch::enabled());
         assert!(of(&mine, true).is_empty(), "taken once");
         // Two copies, the later address touched first: given by address.
         copies[2].resend(0, 0x40);

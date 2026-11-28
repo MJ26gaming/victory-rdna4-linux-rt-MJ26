@@ -639,7 +639,24 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+        self.detile_with_scratch(tiled, mip, slice, linear, row_pitch, depth_pitch, &mut Vec::new())
+    }
+
+    /// Detile using caller-owned storage for the tiled and linear offsets
+    /// and byte lengths of a row's runs. The storage can be reused for the
+    /// next subresource.
+    #[allow(clippy::too_many_arguments)]
+    pub fn detile_with_scratch(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+        runs: &mut Vec<(usize, usize, usize)>,
+    ) -> Result<(), Error> {
+        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch, runs)
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -652,7 +669,7 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch, &mut Vec::new())
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
@@ -665,6 +682,7 @@ impl Layout {
         slice: u32,
         row_pitch: usize,
         depth_pitch: usize,
+        runs: &mut Vec<(usize, usize, usize)>,
     ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
@@ -710,7 +728,7 @@ impl Layout {
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
+        runs.clear();
         if !linear {
             let mut first_linear = 0;
             let mut first_tiled = self.column(m, 0) as usize;
@@ -1038,6 +1056,7 @@ mod tests {
                 ..desc(64, 32, 7, 4, Swizzle::SW_4KB_S)
             },
         ];
+        let mut runs = vec![(usize::MAX, usize::MAX, usize::MAX)];
         for d in cases {
             let l = Layout::new(&d).unwrap();
             let mut seen = vec![false; l.size as usize];
@@ -1055,7 +1074,10 @@ mod tests {
                         .collect();
                     l.tile(&mut tiled, mip, slice, &linear, row, plane).unwrap();
                     let mut back = vec![0xcc; linear.len()];
+                    let mut reused = back.clone();
                     l.detile(&tiled, mip, slice, &mut back, row, plane).unwrap();
+                    l.detile_with_scratch(&tiled, mip, slice, &mut reused, row, plane, &mut runs).unwrap();
+                    assert_eq!(reused, back);
                     for z in 0..m.depth {
                         let base = z as usize * plane;
                         for y in 0..m.height {

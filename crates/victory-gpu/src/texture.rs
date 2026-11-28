@@ -1248,17 +1248,26 @@ impl Staging {
         read
     }
 
+    fn refresh_watch(&self, guarded: bool, asked: u64) -> Option<(u64, bool)> {
+        let start = self.memory as usize;
+        let started = std::time::Instant::now();
+        crate::watch::with_writes(start, start + self.read, guarded, |answer| {
+            REFRESH_WAITS[1].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            let (now, written) = answer?;
+            Some((now, asked != 0 && written.iter().all(|&(_, w)| w <= asked)))
+        })
+    }
+
     fn refresh_timed(&self) -> usize {
         let size = self.read;
-        let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+        if !alone && let Some((now, unwritten)) = self.refresh_watch(false, last.asked) {
+            if unwritten {
                 return 0;
             }
             last.asked = now;
@@ -1287,14 +1296,13 @@ impl Staging {
         let mut blind = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, unwritten)) = self.refresh_watch(true, last.asked)
         {
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
-                .wrapping_add((start >> 16) as u64)
+                .wrapping_add((self.memory as usize >> 16) as u64)
                 .is_multiple_of(HASH_EVERY);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
@@ -1517,10 +1525,13 @@ impl Staging {
                 linear.fill(0);
                 continue;
             }
-            if let Err(e) =
-                self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
-            {
+            thread_local! {
+                static ROW_RUNS: std::cell::RefCell<Vec<(usize, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let detiled = crate::refresh_scratch::with(&ROW_RUNS, |runs| {
+                self.layout.detile_with_scratch(tiled, mip, slice, linear, pitch, pitch * rows as usize, runs)
+            });
+            if let Err(e) = detiled {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
             }
