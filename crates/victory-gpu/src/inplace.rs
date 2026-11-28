@@ -198,6 +198,17 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
+/// Before the runtime gives up title memory the card may read or write in
+/// place (renderer port 1's private pages under Wine, after
+/// [`title_memory_freeing`]): what the title submitted so far goes to the
+/// card, and everything in the air is settled, so that nothing still to run
+/// there names it once it is gone. From the title's own calls only: not on
+/// a thread of ours inside a submission.
+pub fn title_memory_quiesce() {
+    crate::queue::before_sync();
+    crate::host::settle_everything();
+}
+
 /// The line of what is in place, every ten seconds while [`level`] is on.
 fn say() {
     static LAST: AtomicU64 = AtomicU64::new(0);

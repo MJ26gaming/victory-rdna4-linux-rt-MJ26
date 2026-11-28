@@ -2041,6 +2041,29 @@ fn placeholder(block: usize) -> bool {
     status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
 }
 
+/// Title memory that is never made read-only (`on`), or is again a candidate
+/// (`!on`): `[at, at + len)`. For memory the card reads and writes in place
+/// under Wine (renderer port 1's private 32-bit heap): the card's driver
+/// does not take pages made read-only under it. Its blocks are told as
+/// written at every asking instead.
+pub fn title_memory_unguarded(at: usize, len: usize, on: bool) {
+    let blocks = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let mut list = UNGUARDED.write().unwrap_or_else(|e| e.into_inner());
+    list.retain(|&r| r != blocks);
+    if on {
+        list.push(blocks);
+    }
+}
+
+/// [`title_memory_unguarded`]'s ranges, in blocks.
+static UNGUARDED: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether `block` is never to be made read-only ([`title_memory_unguarded`]).
+fn unguarded(block: usize) -> bool {
+    let list = UNGUARDED.read().unwrap_or_else(|e| e.into_inner());
+    !list.is_empty() && list.iter().any(|&(first, end)| (first..end).contains(&block))
+}
+
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
@@ -2772,7 +2795,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if cover(&g, block, block + 1, None) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) && !unguarded(block) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect(&g, from, to);
@@ -2836,7 +2859,7 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) && !unguarded(block) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect_claimed(&g, from, to);
@@ -2999,7 +3022,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     if g.protected.contains(block) {
         return true;
     }
-    if g.left_alone(block) || g.rests(block, rest()) {
+    if g.left_alone(block) || g.rests(block, rest()) || unguarded(block) {
         return false;
     }
     // Ahead of the protection.

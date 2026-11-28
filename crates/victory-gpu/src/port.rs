@@ -102,6 +102,8 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
+static PRIVATE_REGIONS: AtomicU64 = AtomicU64::new(0);
+
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
@@ -167,9 +169,46 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
 }
 
+/// Whether the card reads and writes the pages of a section's view opened in
+/// place, asked once of `device` ([`crate::inplace::probe`], on memory of
+/// its own). Under Proton (vkd3d-proton on RADV, 2026-11-26) the opening
+/// succeeds but the card sees other pages: the title's constants read as
+/// zeros and the screen stays black. Where it does not, the port stays off
+/// and everything goes as without it.
+fn sections_seen(device: &ID3D12Device) -> bool {
+    static SEEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SEEN.get_or_init(|| {
+        // Under Wine it is known, and asking costs the device: a submission
+        // that uses a section in place is rejected (runs play-lost and the
+        // parallel GPU tests that crashed with it).
+        if crate::wine::on_wine() {
+            tracing::warn!("renderer port 1 (VICTORY_PORT_CONSTANTS=1): sections are not seen in place under Wine; only private memory is placed");
+            return false;
+        }
+        let probe = crate::inplace::probe(device, &|| None, 0);
+        let seen = probe.section_reads && probe.section_writes;
+        if !seen {
+            tracing::warn!(
+                reads = probe.section_reads,
+                writes = probe.section_writes,
+                "renderer port 1 (VICTORY_PORT_CONSTANTS=1) stays off: the card does not see a section's pages opened in place on this system"
+            );
+        }
+        seen
+    })
+}
+
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+    // Private memory (the 32-bit heap's pages under Wine, `xmem`'s
+    // `map_private`): the allocation that holds it, opened where it is.
+    if crate::inplace::private_whole(at as usize, (end - at) as usize) {
+        return open_private(device, at, end);
+    }
+    if crate::wine::on_wine() && std::env::var_os("VICTORY_PORT_PRIVATE").is_some_and(|v| v == "1") && !sections_seen(device) {
+        return Err((5, "the card does not see a section's pages in place here".into()));
+    }
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
@@ -222,6 +261,45 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             unmap();
             Err((5, format!("refused by the host: {e}")))
         }
+    }
+}
+
+/// [`open_region`] of private memory: the stretch of it that holds `[at,
+/// end)` (one allocation, read-write, kept to what may be ported), opened as
+/// a host heap at the title's own address. The runtime lets it go
+/// (`crate::inplace::title_memory_freeing`) and waits for the card before
+/// it gives the memory up.
+fn open_private(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+    // SAFETY: plain data filled in by the query.
+    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    if unsafe { mem::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
+        return Err((3, "not known to the host".to_owned()));
+    }
+    let mut first = info.BaseAddress as u64;
+    let mut bytes = info.RegionSize as u64;
+    if first < LOW && first + bytes > LOW {
+        bytes = LOW.saturating_sub(first);
+    }
+    if bytes > MOST {
+        (first, bytes) = (at, end - at);
+    }
+    if first > at || first + bytes < end || !first.is_multiple_of(K64) || !bytes.is_multiple_of(K64) {
+        return Err((3, format!("the private stretch {first:#x}+{bytes:#x} does not hold it")));
+    }
+    match crate::inplace::open(device, crate::inplace::From::Part(first as usize, bytes as usize)) {
+        Ok(heap) => {
+            let n = PRIVATE_REGIONS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 32 || n.is_power_of_two() {
+                tracing::info!(
+                    start = format_args!("{first:#x}"),
+                    bytes,
+                    "renderer port 1: a stretch of the title's graphics memory, private memory, opened as a host heap where it is"
+                );
+            }
+            Ok(Region { start: first, end: first + bytes, heap })
+        }
+        Err(e) => Err((5, format!("refused by the host: {e}"))),
     }
 }
 

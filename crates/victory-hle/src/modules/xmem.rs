@@ -469,6 +469,13 @@ impl Section {
 }
 
 impl Section {
+    /// Whether a page of the `n` from `index` on was committed, as far as
+    /// views and the kept window asked (a page never committed holds zeros).
+    fn any_committed(&self, index: usize, n: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        (index..(index + n).min(self.pages)).any(|p| self.committed[p / 64].load(Ordering::Acquire) >> (p % 64) & 1 != 0)
+    }
+
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
@@ -534,6 +541,8 @@ struct Physical {
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
     holes: HashMap<usize, usize>,
+    /// Mapping starts backed by private reservation memory.
+    private: std::collections::BTreeSet<usize>,
 }
 
 impl Physical {
@@ -859,8 +868,39 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         return false;
     };
     let (mut within, mut done) = (offset % PAGE, 0);
+    // Pages that are private memory now ([`map_into`]) have their bytes
+    // where they are mapped: written there. Held until done, so that none
+    // is given back to its section meanwhile.
+    let private = PRIVATE_AT.read().unwrap_or_else(|e| e.into_inner());
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
+        let key = section_key(slice);
+        if !private.is_empty() && (0..*n).any(|p| private.contains_key(&(key, slice.index + p))) {
+            // Page by page: some of them at their addresses.
+            let (mut w, mut d) = (within, done);
+            for p in 0..*n {
+                let kk = (PAGE - w).min(done + k - d);
+                if kk == 0 {
+                    break;
+                }
+                let one = Slice { index: slice.index + p, section: slice.section.clone() };
+                if let Some(&at) = private.get(&(key, one.index)) {
+                    // SAFETY: committed private memory of a mapped page.
+                    unsafe { std::ptr::copy_nonoverlapping(data[d..].as_ptr(), (at + w) as *mut u8, kk) };
+                } else if let Some(at) = one.section.window(one.index, 1) {
+                    // SAFETY: as below.
+                    unsafe { std::ptr::copy_nonoverlapping(data[d..].as_ptr(), (at + w) as *mut u8, kk) };
+                } else {
+                    let Some(mut view) = View::map(&one, 1) else {
+                        return false;
+                    };
+                    view.bytes()[w..w + kk].copy_from_slice(&data[d..d + kk]);
+                }
+                (w, d) = (0, d + kk);
+            }
+            (within, done) = (0, done + k);
+            continue;
+        }
         if let Some(at) = slice.section.window(slice.index, *n) {
             // SAFETY: committed bytes of the section's view, which `runs`
             // holds; the title's other uses of them race as on the console.
@@ -914,6 +954,15 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    // A private page ([`map_into`]) is written where it is mapped, by
+    // `write_physical`.
+    {
+        let private = PRIVATE_AT.read().unwrap_or_else(|e| e.into_inner());
+        let key = section_key(slice);
+        if !private.is_empty() && (0..*n).any(|p| private.contains_key(&(key, slice.index + p))) {
+            return None;
+        }
+    }
     let view = match slice.section.window(slice.index, *n) {
         Some(at) => Window::Kept(at, slice.section.clone()),
         None => Window::Own(View::map(slice, *n)?),
@@ -1112,6 +1161,173 @@ fn port_on() -> bool {
 /// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+// Private-region lock order:
+// * Mapping paths take PHYSICAL, then victory_gpu's MAPPING write lock.
+//   PAGES is only held briefly under PHYSICAL to look up slices, and is
+//   dropped before demotion. LOW_RESERVATIONS and PRIVATE_REGIONS are each
+//   held briefly, never across a call that waits for GPU work.
+// * PRIVATE_AT is taken under PHYSICAL/MAPPING. While held, the section's
+//   window OnceLock may initialize; deactivation also takes SHOWN and calls
+//   the GPU notification paths below. DirectStorage drops PAGES before it
+//   takes PRIVATE_AT, and never takes PHYSICAL while holding PRIVATE_AT.
+// * GPU notifications take their own locks beneath PHYSICAL/MAPPING: the
+//   descriptor remap queue, in-place VIEWS and port REGIONS, shadow LOOSE
+//   and buffer tables, retirement queue, texture-back tracking, watch GUARDS
+//   and UNGUARDED. These are taken by their helpers, generally separately;
+//   the guards may consult UNGUARDED. SHOWN is released before notification.
+// * The only wait for queued submissions or flights is in deactivate, after
+//   title_memory_freeing, with PHYSICAL/MAPPING held and PRIVATE_REGIONS and
+//   PRIVATE_AT released. TITLE_CALL permits it only in a title mapping call;
+//   GPU mapping threads may hold submission locks and never wait there.
+//   Outside title calls this follows SlaktarnVI's non-waiting demotion and
+//   its logged risk that work already in flight can still name the allocation.
+// No code may acquire PHYSICAL while holding any of the private locks.
+//
+/// `VirtualFree`'s flag that joins adjacent placeholders into one (not in
+/// `windows-sys` here).
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+
+/// Renderer port 1 under Wine: the pages of the title's 32-bit graphics
+/// heap are private memory, the whole reservation one allocation
+/// ([`activate`]; the title's mappings into it are copies, [`map_into`]),
+/// not views of their section. vkd3d-proton on RADV opens a heap on a
+/// section's view without error but the card does not see its pages (the
+/// in-place probe, 2026-11-26: the screen stayed black); private memory it
+/// sees. Off unless `VICTORY_PORT_PRIVATE=1` while it is tried: the first
+/// try, an allocation per mapping and write-watched, lost the device at once
+/// (the kernel rejected a submission), and the title's 174 MB constants
+/// buffer crossed three of those allocations.
+fn port_private() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PRIVATE_IN_TEST.get() {
+        return on;
+    }
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| on_wine() && std::env::var_os("VICTORY_PORT_PRIVATE").is_some_and(|v| v == "1"));
+    port_on() && *ON
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`port_private`] on or off on this thread.
+    static PRIVATE_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// This thread is in one of the title's mapping calls (not one of the
+    /// GPU's page mappings on a thread of ours, which may hold the
+    /// submission lock): the card may be waited for there.
+    static TITLE_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`TITLE_CALL`] while it lives.
+struct TitleCall(bool);
+
+impl TitleCall {
+    fn begin() -> TitleCall {
+        TitleCall(TITLE_CALL.replace(true))
+    }
+}
+
+impl Drop for TitleCall {
+    fn drop(&mut self) {
+        TITLE_CALL.set(self.0);
+    }
+}
+
+/// A 32-bit graphics reservation as one private allocation ([`activate`]),
+/// or one that is views for good (`refused`: it could not be one, or a page
+/// of it was to show at a second address).
+struct PrivateRegion {
+    base: usize,
+    bytes: usize,
+    refused: bool,
+}
+
+static PRIVATE_REGIONS: Mutex<Vec<PrivateRegion>> = Mutex::new(Vec::new());
+
+/// The 32-bit graphics reservation that holds `[base, base + len)`, if its
+/// pages are to be private memory ([`port_private`]): its base, bytes and
+/// whether it is one private allocation already. `None` for other memory
+/// and for a region that is views for good.
+fn private_region(base: usize, len: usize) -> Option<(usize, usize, bool)> {
+    if !port_private() {
+        return None;
+    }
+    let (at, bytes) = LOW_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|&(at, bytes)| at <= base && base + len <= at + bytes)?;
+    let regions = PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    region_status(&regions, at, bytes)
+}
+
+/// State of a known reservation, independent of process-global bookkeeping.
+fn region_status(regions: &[PrivateRegion], at: usize, bytes: usize) -> Option<(usize, usize, bool)> {
+    match regions.iter().find(|r| r.base == at) {
+        Some(r) if r.refused => None,
+        Some(_) => Some((at, bytes, true)),
+        None => Some((at, bytes, false)),
+    }
+}
+
+/// The active private region ([`activate`]) that holds `at`: base, bytes.
+fn active_region_at(at: usize) -> Option<(usize, usize)> {
+    PRIVATE_REGIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|r| !r.refused && r.base <= at && at < r.base + r.bytes)
+        .map(|r| (r.base, r.bytes))
+}
+
+fn refuse_region(base: usize, bytes: usize) {
+    let mut regions = PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    match regions.iter_mut().find(|r| r.base == base) {
+        Some(r) => r.refused = true,
+        None => regions.push(PrivateRegion { base, bytes, refused: true }),
+    }
+}
+
+/// Where a page that is private memory now has its bytes: by its section
+/// (`Arc::as_ptr`) and index, the address. The section holds what the page
+/// held before it was mapped there and gets it back when it is unmapped;
+/// meanwhile writes to the page ([`write_physical`]) go to the address.
+static PRIVATE_AT: LazyLock<RwLock<HashMap<(usize, usize), usize>>> = LazyLock::new(Default::default);
+
+/// Private pages since the start: mappings into a private region, taken
+/// away (their bytes given back to the section), regions made views again
+/// because another address showed a page, of those outside a title call (the
+/// card not waited for).
+static PRIVATE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn section_key(slice: &Slice) -> usize {
+    Arc::as_ptr(&slice.section) as usize
+}
+
+/// Copies `len` bytes between the section's pages from `slice` on and
+/// `at`: into the section (`back`) or out of it.
+fn section_copy(slice: &Slice, at: usize, len: usize, back: bool) -> bool {
+    let n = len / PAGE;
+    let copy = |section: usize| {
+        let (from, to) = if back { (at, section) } else { (section, at) };
+        // SAFETY: `len` committed bytes at both: the section's view of the
+        // slices and the private memory at `at`, which do not overlap.
+        unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+    };
+    if let Some(section) = slice.section.window(slice.index, n) {
+        copy(section);
+        return true;
+    }
+    let Some(mut view) = View::map(slice, n) else {
+        return false;
+    };
+    copy(view.bytes().as_mut_ptr() as usize);
+    true
+}
+
 /// Pages given another place in their section so far by [`arrange`], and
 /// the times it found a page that was not fresh.
 static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1226,6 +1442,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    let _title = TitleCall::begin();
     if port_on()
         && let Some(pages) = &pages
     {
@@ -1285,6 +1502,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    let _title = TitleCall::begin();
     lift_thread();
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
@@ -1327,6 +1545,13 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
+    // A GPU mapping must never replace pages in an opened private heap.
+    // Demote every private destination before changing any of its pages.
+    for k in (0..len).step_by(PAGE) {
+        if let Some((base, bytes)) = active_region_at(to + k) {
+            deactivate(&mut physical, base, bytes);
+        }
+    }
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1563,6 +1788,18 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // A private page ([`map_into`]) that an op shows, or an op at an address
+    // in a private region: the region is views first. (These are the GPU's
+    // page mappings: never of the 32-bit heap, as far as is known.)
+    for op in &ops {
+        if let Some(slice) = &op.slice {
+            demote(physical, slice, 1);
+        }
+        if let Some((base, bytes)) = active_region_at(op.at) {
+            deactivate(physical, base, bytes);
+        }
+    }
+
     for op in &mut ops {
         let there = physical
             .views
@@ -1571,7 +1808,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             .filter(|(base, view)| op.at < **base + view.0)
             .map(|(base, view)| (*base, view.0));
         match there {
-            Some((base, PAGE)) if base == op.at => {
+            Some((base, PAGE)) if base == op.at && !physical.private.contains(&base) => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
                 }
@@ -1738,8 +1975,186 @@ mod pool {
 }
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
-/// must lie in one placeholder.
+/// must lie in one placeholder (or in an active private region).
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    // A page private at another address is to show here too: views there.
+    demote(physical, &slice, len / PAGE);
+    if let Some((region, bytes, active)) = private_region(base, len)
+        && (active || activate(physical, region, bytes))
+    {
+        if !shown_elsewhere(&slice, len / PAGE) {
+            map_into(physical, base, len, &slice);
+            return true;
+        }
+        // One page at two addresses: only views can be that.
+        deactivate(physical, region, bytes);
+    }
+    map_view(physical, base, len, slice)
+}
+
+/// Whether a page of the `n` slices from `slice` on is shown at an address.
+fn shown_elsewhere(slice: &Slice, n: usize) -> bool {
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    (0..n).any(|k| !shown.at(&Slice { index: slice.index + k, section: slice.section.clone() }).is_empty())
+}
+
+/// The private region ([`activate`]) of a private page among the `n`
+/// slices from `slice` on goes back to views: a page that two addresses
+/// show is one page at both.
+fn demote(physical: &mut Physical, slice: &Slice, n: usize) {
+    if physical.private.is_empty() {
+        return;
+    }
+    let key = section_key(slice);
+    let addresses: Vec<usize> = {
+        let private = PRIVATE_AT.read().unwrap_or_else(|e| e.into_inner());
+        (0..n).filter_map(|k| private.get(&(key, slice.index + k)).copied()).collect()
+    };
+    let regions: Vec<(usize, usize)> = addresses.into_iter().filter_map(active_region_at).collect();
+    for (base, bytes) in regions {
+        if active_region_at(base).is_some() {
+            deactivate(physical, base, bytes);
+        }
+    }
+}
+
+/// The 32-bit graphics reservation `[base, base + bytes)` made one private
+/// allocation, at the first mapping into it: its placeholders (the title
+/// splits it in five) joined into one, replaced by read-write private memory
+/// without write watching (Wine keeps write-watched pages read-only between
+/// askings, and so would the guards: the card's driver takes neither), the
+/// GPU side told it is private memory that is never guarded. One allocation,
+/// so that the title's buffers that cross its mappings (its 174 MB one
+/// crosses three) are one heap's. False, and the region views for good, if
+/// anything of it is mapped already or the host refuses.
+fn activate(physical: &mut Physical, base: usize, bytes: usize) -> bool {
+    let end = base + bytes;
+    if physical.views.range(..end).next_back().is_some_and(|(&at, &(len, _))| at + len > base) {
+        tracing::warn!(base = format_args!("{base:#x}"), bytes, "renderer port 1: private allocation refused because the reservation already contains views");
+        refuse_region(base, bytes);
+        return false;
+    }
+    // SAFETY (both): placeholders of the reservation, nothing mapped in them.
+    // Joined, if split (a reservation never split is one already).
+    unsafe { VirtualFree(base as *mut c_void, bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) };
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            base as *const c_void,
+            bytes,
+            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
+    } as usize;
+    if at != base {
+        tracing::warn!(base = format_args!("{base:#x}"), bytes, error = %std::io::Error::last_os_error(), "the 32-bit graphics heap not made private memory: views, as before");
+        refuse_region(base, bytes);
+        return false;
+    }
+    physical.holes.retain(|&at, _| at < base || at >= end);
+    victory_gpu::title_memory_allocated(base, bytes);
+    victory_gpu::title_memory_unguarded(base, bytes, true);
+    PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).push(PrivateRegion { base, bytes, refused: false });
+    tracing::info!(base = format_args!("{base:#x}"), bytes, "renderer port 1: the 32-bit graphics heap is one allocation of private memory (VICTORY_PORT_PRIVATE)");
+    true
+}
+
+/// [`map`] in an active private region: the pages' bytes copied in (zeros
+/// for pages never written), no system call.
+fn map_into(physical: &mut Physical, base: usize, len: usize, slice: &Slice) {
+    {
+        let mut private = PRIVATE_AT.write().unwrap_or_else(|e| e.into_inner());
+        if !slice.section.any_committed(slice.index, len / PAGE) || !section_copy(slice, base, len, false) {
+            // SAFETY: committed private memory of the region.
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0, len) };
+        }
+        let key = section_key(slice);
+        for k in 0..len / PAGE {
+            private.insert((key, slice.index + k), base + k * PAGE);
+        }
+    }
+    shown_mut().note(base, len, slice);
+    victory_gpu::title_memory_remapped(base, len);
+    physical.views.insert(base, (len, slice.clone()));
+    physical.private.insert(base);
+    PRIVATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A mapping in an active private region is taken away: what the card holds
+/// in place there is let go, its bytes go back to the section. The memory
+/// stays (the region's allocation is whole), so nothing the card still runs
+/// loses it.
+fn give_back(at: usize, size: usize, slice: &Slice) {
+    victory_gpu::title_memory_freeing(at, size);
+    let mut private = PRIVATE_AT.write().unwrap_or_else(|e| e.into_inner());
+    if !section_copy(slice, at, size, true) {
+        tracing::warn!(address = format_args!("{at:#x}"), size, "a private page's bytes not given back to its section");
+    }
+    let key = section_key(slice);
+    for k in 0..size / PAGE {
+        private.remove(&(key, slice.index + k));
+    }
+    PRIVATE_STATS[1].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The active private region `[base, base + bytes)` becomes views for good:
+/// what the card holds there goes (in a title call the card is waited for:
+/// this memory is given up), each mapping's bytes go back to its section,
+/// the allocation becomes one placeholder again, and every mapping is a view
+/// of its pages where it was.
+fn deactivate(physical: &mut Physical, base: usize, bytes: usize) {
+    let end = base + bytes;
+    let mapped: Vec<(usize, usize, Slice)> = physical
+        .views
+        .range(base..end)
+        .map(|(&at, (len, slice))| (at, *len, slice.clone()))
+        .collect();
+    victory_gpu::title_memory_freeing(base, bytes);
+    if TITLE_CALL.get() {
+        victory_gpu::title_memory_quiesce();
+    } else {
+        let n = PRIVATE_STATS[3].fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::warn!(base = format_args!("{base:#x}"), bytes, n, "the 32-bit heap made views again outside a title call: the card not waited for");
+        }
+    }
+    {
+        let mut private = PRIVATE_AT.write().unwrap_or_else(|e| e.into_inner());
+        for (at, len, slice) in &mapped {
+            physical.views.remove(at);
+            physical.private.remove(at);
+            shown_mut().forget(*at, *len, slice);
+            victory_gpu::title_memory_unmapping(*at, *len);
+            if !section_copy(slice, *at, *len, true) {
+                tracing::warn!(address = format_args!("{at:#x}"), len, "a private page's bytes not given back to its section");
+            }
+            let key = section_key(slice);
+            for k in 0..len / PAGE {
+                private.remove(&(key, slice.index + k));
+            }
+        }
+        victory_gpu::title_memory_freed(base, bytes);
+        victory_gpu::title_memory_unguarded(base, bytes, false);
+        // SAFETY: the region's private memory, back to one placeholder; the
+        // lock keeps writes by page ([`write_physical`]) out until then.
+        if unsafe { VirtualFree(base as *mut c_void, bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 {
+            tracing::error!(base = format_args!("{base:#x}"), bytes, error = %std::io::Error::last_os_error(), "the 32-bit heap's private memory not given back");
+        }
+    }
+    refuse_region(base, bytes);
+    PRIVATE_STATS[2].fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(base = format_args!("{base:#x}"), bytes, "renderer port 1: a page of the 32-bit heap shown at a second address: the heap is views again for good");
+    for (at, len, slice) in mapped {
+        if !map_view(physical, at, len, slice) {
+            tracing::error!(address = format_args!("{at:#x}"), len, "a page of the 32-bit heap not mapped as a view again");
+        }
+    }
+}
+
+/// [`map`] as a view of the section, as it always was.
+fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
     if !show(base, len, &slice, own) {
         return false;
@@ -1902,17 +2317,23 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             victory_gpu::title_memory_splitting(at, size);
         }
         victory_gpu::title_memory_unmapping(at, size);
-        // SAFETY: a view we mapped; it becomes a placeholder again.
-        let gone = counted(Call::Unmap, || unsafe {
-            UnmapViewOfFile2(
-                GetCurrentProcess(),
-                MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: at as *mut c_void,
-                },
-                MEM_PRESERVE_PLACEHOLDER,
-            )
-        });
-        if gone != 0 && at >= base && at + size <= end {
+        let private = physical.private.remove(&at);
+        let gone = if private {
+            give_back(at, size, &slice);
+            1
+        } else {
+            // SAFETY: a view we mapped; it becomes a placeholder again.
+            counted(Call::Unmap, || unsafe {
+                UnmapViewOfFile2(
+                    GetCurrentProcess(),
+                    MEMORY_MAPPED_VIEW_ADDRESS {
+                        Value: at as *mut c_void,
+                    },
+                    MEM_PRESERVE_PLACEHOLDER,
+                )
+            })
+        };
+        if gone != 0 && !private && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
         if at < base {
@@ -2015,6 +2436,37 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // A full release of the private allocation must give the physical pages
+    // back first. Serialize with mapping and storage writers, and wait only
+    // here, on a title call, before giving the allocation to the host.
+    if port_private() && kind == MEM_RELEASE && size == 0 {
+        let _title = TitleCall::begin();
+        let mut physical = physical();
+        if let Some((base, bytes)) = active_region_at(address as usize).filter(|(base, _)| *base == address as usize) {
+            let _changing = victory_gpu::title_memory_remapping();
+            let mapped: Vec<_> = physical.views.range(base..base + bytes)
+                .map(|(&at, (len, slice))| (at, *len, slice.clone())).collect();
+            victory_gpu::title_memory_freeing(base, bytes);
+            victory_gpu::title_memory_quiesce();
+            unmap(&mut physical, base, bytes);
+            // SAFETY: the title's arguments; this is the allocation's base.
+            let released = unsafe { VirtualFree(address, size, kind) };
+            if released != 0 {
+                victory_gpu::title_memory_freed(base, bytes);
+                victory_gpu::title_memory_unguarded(base, bytes, false);
+                PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.base != base);
+                LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(at, _)| at != base);
+            } else {
+                // A failed host release leaves the allocation in place.
+                for (at, len, slice) in mapped {
+                    if !map(&mut physical, at, len, slice) {
+                        tracing::error!(address = format_args!("{at:#x}"), len, "private mapping could not be restored after VirtualFree failed");
+                    }
+                }
+            }
+            return released;
+        }
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
@@ -2049,6 +2501,260 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_region_states_include_permanent_refusal() {
+        let mut regions = Vec::new();
+        assert_eq!(region_status(&regions, 0x10000, PAGE), Some((0x10000, PAGE, false)));
+        regions.push(PrivateRegion { base: 0x10000, bytes: PAGE, refused: false });
+        assert_eq!(region_status(&regions, 0x10000, PAGE), Some((0x10000, PAGE, true)));
+        assert_eq!(region_status(&regions, 0x20000, PAGE), Some((0x20000, PAGE, false)));
+        regions[0].refused = true;
+        assert_eq!(region_status(&regions, 0x10000, PAGE), None);
+    }
+
+    /// Placeholders the title split are joined again into one
+    /// (`MEM_COALESCE_PLACEHOLDERS`), which private memory then replaces
+    /// whole, and which goes back to one placeholder.
+    #[test]
+    fn split_placeholders_join_again_and_take_private_memory_whole() {
+        // SAFETY (the whole test): a placeholder of our own.
+        unsafe {
+            let base = VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) as usize;
+            assert_ne!(base, 0);
+            // Split as the title does: 1 + 3 pages, then 1 + 2.
+            assert_ne!(VirtualFree(base as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            assert_ne!(VirtualFree((base + PAGE) as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            assert_ne!(VirtualFree(base as *mut c_void, 4 * PAGE, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS), 0, "joined: {}", std::io::Error::last_os_error());
+            let at = VirtualAlloc2(GetCurrentProcess(), base as *const c_void, 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0) as usize;
+            assert_eq!(at, base, "private memory over all of it: {}", std::io::Error::last_os_error());
+            ((base + 3 * PAGE + 8) as *mut u8).write(1);
+            assert_ne!(VirtualFree(base as *mut c_void, 4 * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0, "back to a placeholder");
+            assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// A 32-bit graphics reservation as the title's heap, for the private
+    /// pages' tests ([`private_region`]); `n` pages.
+    fn low_heap(n: usize) -> *mut c_void {
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!base.is_null() && (base as usize) < 1 << 32);
+        base
+    }
+
+    /// Whether `at` is private memory (not a view of a section).
+    fn private_at(at: usize) -> bool {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { windows_sys::Win32::System::Memory::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+        n != 0 && info.State == MEM_COMMIT && info.Type == windows_sys::Win32::System::Memory::MEM_PRIVATE
+    }
+
+    /// Renderer port 1 under Wine: the 32-bit heap's pages are private
+    /// memory where they are mapped (a card sees that in place, not a
+    /// section's view), with the bytes the pages held: put in before they
+    /// were mapped, written while they are (by the title, by DirectStorage),
+    /// and still there once they are mapped somewhere else.
+    #[test]
+    fn with_port_1_the_32_bit_heaps_pages_are_private_memory_and_keep_their_bytes() {
+        PRIVATE_IN_TEST.set(Some(true));
+        let base = low_heap(4);
+        let pages = allocate(4);
+        // Put in before the pages are mapped (DirectStorage's way).
+        assert!(write_physical(&pages, 8, &[3; 16]));
+        assert_eq!(XMemMapPhysicalPages(base, 4, pages.as_ptr()), base);
+        let at = base as usize;
+        assert!(private_at(at) && private_at(at + 3 * PAGE), "private memory where the title maps them");
+        // SAFETY (the block): mapped read-write.
+        unsafe {
+            assert_eq!(std::slice::from_raw_parts((at + 8) as *const u8, 16), &[3; 16], "what the pages held");
+            ((at + PAGE + 8) as *mut u8).write(0x55);
+        }
+        // DirectStorage writes while they are mapped: at the title's address.
+        assert!(page_window(&pages, 2 * PAGE, 32).is_none(), "no window on a private page");
+        assert!(write_physical(&pages, 2 * PAGE + 16, &[9; 32]));
+        // SAFETY: as above.
+        assert_eq!(unsafe { std::slice::from_raw_parts((at + 2 * PAGE + 16) as *const u8, 32) }, &[9; 32]);
+        // Unmapped, then shown elsewhere (an ordinary reservation): the bytes.
+        assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
+        let other = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!other.is_null());
+        assert_eq!(XMemMapPhysicalPages(other, 4, pages.as_ptr()), other);
+        let o = other as usize;
+        assert!(!private_at(o), "outside the heap: a view, as before");
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(std::slice::from_raw_parts((o + 8) as *const u8, 16), &[3; 16]);
+            assert_eq!(((o + PAGE + 8) as *const u8).read(), 0x55);
+            assert_eq!(std::slice::from_raw_parts((o + 2 * PAGE + 16) as *const u8, 32), &[9; 32]);
+        }
+        // Mapped in the heap again: private, with the bytes, and shown at
+        // both places a view is needed: `other` still shows them.
+        assert_eq!(XMemMapPhysicalPages(other, 4, std::ptr::null()), other);
+        assert_eq!(XMemMapPhysicalPages(base, 4, pages.as_ptr()), base);
+        assert!(private_at(at));
+        // SAFETY: as above.
+        assert_eq!(unsafe { ((at + PAGE + 8) as *const u8).read() }, 0x55);
+        assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        PRIVATE_IN_TEST.set(None);
+    }
+
+    #[test]
+    fn releasing_private_reservation_returns_pages_and_forgets_region() {
+        PRIVATE_IN_TEST.set(Some(true));
+        let base = low_heap(1);
+        let pages = allocate(1);
+        assert_eq!(XMemMapPhysicalPages(base, 1, pages.as_ptr()), base);
+        let slice = { page_table().pages[&pages[0]].clone() };
+        unsafe { (base as *mut u8).write(0x63) };
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+        assert!(active_region_at(base as usize).is_none());
+        assert!(!PRIVATE_AT.read().unwrap().contains_key(&(section_key(&slice), slice.index)));
+        assert!(!physical().private.contains(&(base as usize)));
+        let other = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(other, 1, pages.as_ptr()), other);
+        assert_eq!(unsafe { (other as *const u8).read() }, 0x63);
+        assert_eq!(XMemMapPhysicalPages(other, 1, std::ptr::null()), other);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+        PRIVATE_IN_TEST.set(None);
+    }
+
+    #[test]
+    fn give_back_removes_only_unmapped_pages_and_keeps_their_bytes() {
+        PRIVATE_IN_TEST.set(Some(true));
+        let base = low_heap(2);
+        let pages = allocate(2);
+        assert_eq!(XMemMapPhysicalPages(base, 2, pages.as_ptr()), base);
+        let slices: Vec<_> = { let table = page_table(); pages.iter().map(|p| table.pages[p].clone()).collect() };
+        unsafe { (base as *mut u8).write(0x5a) };
+        assert_eq!(XMemMapPhysicalPages(base, 1, std::ptr::null()), base);
+        {
+            let private = PRIVATE_AT.read().unwrap();
+            assert!(!private.contains_key(&(section_key(&slices[0]), slices[0].index)));
+            assert_eq!(private.get(&(section_key(&slices[1]), slices[1].index)), Some(&(base as usize + PAGE)));
+        }
+        assert!(active_region_at(base as usize).is_some(), "partial unmap keeps the allocation active");
+        let other = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(other, 1, pages.as_ptr()), other);
+        assert_eq!(unsafe { (other as *const u8).read() }, 0x5a);
+        assert_eq!(XMemMapPhysicalPages(other, 1, std::ptr::null()), other);
+        let second = base.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(second, 1, std::ptr::null()), second);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        PRIVATE_IN_TEST.set(None);
+    }
+
+    /// A page of the private heap that the title shows at a second address
+    /// too makes the heap views again, for good: both addresses show the
+    /// same bytes, and a write through one is seen through the other. The
+    /// GPU's page mappings with a private page as the source do the same.
+    #[test]
+    fn a_private_page_shown_at_a_second_address_makes_the_heap_views() {
+        PRIVATE_IN_TEST.set(Some(true));
+        let base = low_heap(2);
+        let pages = allocate(2);
+        assert_eq!(XMemMapPhysicalPages(base, 2, pages.as_ptr()), base);
+        let at = base as usize;
+        assert!(private_at(at));
+        // SAFETY (the test): mapped read-write.
+        unsafe { (at as *mut u8).write(0x77) };
+        let second = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!second.is_null());
+        assert_eq!(XMemMapPhysicalPages(second, 1, pages.as_ptr()), second);
+        let s = second as usize;
+        assert!(!private_at(at) && !private_at(at + PAGE), "the heap's pages are views again");
+        assert_eq!(region_status(&PRIVATE_REGIONS.lock().unwrap(), at, 2 * PAGE), None, "the reservation is refused permanently");
+        let slices: Vec<_> = { let table = page_table(); pages.iter().map(|p| table.pages[p].clone()).collect() };
+        let private = PRIVATE_AT.read().unwrap();
+        assert!(slices.iter().all(|slice| !private.contains_key(&(section_key(slice), slice.index))), "demotion removes private-page bookkeeping");
+        drop(private);
+        unsafe {
+            assert_eq!((s as *const u8).read(), 0x77, "the bytes the private page held");
+            (s as *mut u8).write(0x88);
+            assert_eq!((at as *const u8).read(), 0x88, "one page at both addresses");
+        }
+        // Views for good: mapped again alone, still a view.
+        assert_eq!(XMemMapPhysicalPages(second, 1, std::ptr::null()), second);
+        assert_eq!(XMemMapPhysicalPages(base, 2, std::ptr::null()), base);
+        assert_eq!(XMemMapPhysicalPages(base, 2, pages.as_ptr()), base);
+        assert!(!private_at(at));
+        unsafe { assert_eq!((at as *const u8).read(), 0x88) };
+        assert_eq!(XMemMapPhysicalPages(base, 2, std::ptr::null()), base);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        // The GPU's page mappings, from a private page of another heap.
+        let heap = low_heap(1);
+        let page = allocate(1);
+        assert_eq!(XMemMapPhysicalPages(heap, 1, page.as_ptr()), heap);
+        let h = heap as usize;
+        assert!(private_at(h));
+        unsafe { ((h + 4) as *mut u8).write(0x99) };
+        let third = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!third.is_null());
+        assert!(map_alias(third as u64, h as u64, PAGE as u64));
+        let t = third as usize;
+        assert!(!private_at(h));
+        assert_eq!(region_status(&PRIVATE_REGIONS.lock().unwrap(), h, PAGE), None, "GPU alias refuses the private region for good");
+        let slice = { page_table().pages[&page[0]].clone() };
+        assert!(!PRIVATE_AT.read().unwrap().contains_key(&(section_key(&slice), slice.index)));
+        unsafe {
+            assert_eq!(((t + 4) as *const u8).read(), 0x99);
+            (t as *mut u8).write(0x11);
+            assert_eq!((h as *const u8).read(), 0x11);
+        }
+        assert!(map_alias(third as u64, 0, PAGE as u64));
+        assert_eq!(XMemMapPhysicalPages(heap, 1, std::ptr::null()), heap);
+        assert_eq!(XMemFreePhysicalPages(1, page.as_ptr()), 1);
+        PRIVATE_IN_TEST.set(None);
+    }
+
+    /// The heap split by the title into pieces and mapped piece by piece is
+    /// one private allocation: a buffer that crosses its pieces lies in one
+    /// (the title's 174 MB constants buffer crosses three).
+    #[test]
+    fn a_heap_split_in_pieces_is_one_private_allocation() {
+        PRIVATE_IN_TEST.set(Some(true));
+        let base = low_heap(4) as usize;
+        // SAFETY: the title's own split of its reservation.
+        unsafe {
+            assert_ne!(VirtualFree(base as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            assert_ne!(VirtualFree((base + PAGE) as *mut c_void, 2 * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+        }
+        let pages = allocate(4);
+        for (first, n) in [(1usize, 2usize), (0, 1), (3, 1)] {
+            let at = (base + first * PAGE) as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(at, n, pages[first..].as_ptr()), at);
+        }
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        assert_ne!(unsafe { windows_sys::Win32::System::Memory::VirtualQuery(base as *const c_void, &mut info, size_of_val(&info)) }, 0);
+        assert_eq!((info.BaseAddress as usize, info.RegionSize), (base, 4 * PAGE), "one allocation over the pieces");
+        assert!(private_at(base));
+        // A write across two pieces, and DirectStorage's into the last.
+        // SAFETY: mapped read-write.
+        unsafe { std::ptr::write_bytes((base + PAGE - 8) as *mut u8, 0x42, 16) };
+        assert!(write_physical(&pages, 3 * PAGE + 4, &[7; 4]));
+        unsafe {
+            assert_eq!(std::slice::from_raw_parts((base + PAGE - 8) as *const u8, 16), &[0x42; 16]);
+            assert_eq!(std::slice::from_raw_parts((base + 3 * PAGE + 4) as *const u8, 4), &[7; 4]);
+        }
+        for (first, n) in [(1usize, 2usize), (0, 1), (3, 1)] {
+            let at = (base + first * PAGE) as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(at, n, std::ptr::null()), at);
+        }
+        let other = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert_eq!(XMemMapPhysicalPages(other, 4, pages.as_ptr()), other);
+        let o = other as usize;
+        unsafe {
+            assert_eq!(std::slice::from_raw_parts((o + PAGE - 8) as *const u8, 16), &[0x42; 16], "given back to the pages");
+            assert_eq!(std::slice::from_raw_parts((o + 3 * PAGE + 4) as *const u8, 4), &[7; 4]);
+        }
+        assert_eq!(XMemMapPhysicalPages(other, 4, std::ptr::null()), other);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        PRIVATE_IN_TEST.set(None);
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
