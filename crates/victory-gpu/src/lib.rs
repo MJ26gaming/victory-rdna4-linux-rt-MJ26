@@ -45,6 +45,7 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod port;
+mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]

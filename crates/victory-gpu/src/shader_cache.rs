@@ -108,6 +108,7 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    hash.update(&[u8::from(victory_shader::emit::constants_raw())]);
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
