@@ -1685,10 +1685,32 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+// One sample per batch and runner, rather than timing every small job.
+static WIDE_EACH_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn copy_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_STATS").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn wide_each_line(frames: f64) {
+    if !copy_stats() {
+        return;
+    }
+    let [batches, wall, caller, caller_items, other, other_items] =
+        WIDE_EACH_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    let ms = |ns| ns / 1e6;
+    tracing::info!(
+        "wide_each per frame: {batches:.0} batches, {:.2} ms elapsed; caller {:.0} items in {:.2} ms, other threads {:.0} items in {:.2} ms summed",
+        ms(wall), caller_items, ms(caller), other_items, ms(other),
+    );
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let timing = copy_stats().then(|| (std::time::Instant::now(), std::thread::current().id()));
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -1696,17 +1718,37 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
+                if let Some((_, caller)) = timing {
+                    let started = std::time::Instant::now();
+                    let mut items = 0;
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        work(i);
+                        items += 1;
                     }
-                    work(i);
+                    let slot = if std::thread::current().id() == caller { 2 } else { 4 };
+                    WIDE_EACH_STATS[slot].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    WIDE_EACH_STATS[slot + 1].fetch_add(items, Ordering::Relaxed);
+                } else {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        work(i);
+                    }
                 }
             }) as Job
         })
         .collect();
     wide(jobs);
+    if let Some((started, _)) = timing {
+        WIDE_EACH_STATS[0].fetch_add(1, Ordering::Relaxed);
+        WIDE_EACH_STATS[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].

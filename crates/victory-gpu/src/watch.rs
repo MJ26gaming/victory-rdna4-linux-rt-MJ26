@@ -172,20 +172,31 @@ impl Notes {
 
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
-    fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
-        match pieces(first, last) {
-            Some(pieces) => pieces.into_iter().all(|(from, to)| {
-                let s = self.read(shard_of(from));
-                s.written.range(from..to).all(|(&p, &w)| each(p, w))
-            }),
-            None => {
-                let mut all: Vec<(usize, u64)> = Vec::new();
-                for shard in 0..SHARDS {
-                    all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
-                }
-                all.sort_unstable();
-                all.into_iter().all(|(p, w)| each(p, w))
+    fn each(&self, first: usize, last: usize, each: impl FnMut(usize, u64) -> bool) -> bool {
+        self.each_with(first, last, each, copy_journal_ranges())
+    }
+
+    fn each_with(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool, fast: bool) -> bool {
+        if fast && last.checked_sub(first) == Some(1) {
+            let s = self.read(shard_of(first));
+            return s.written.get(&first).is_none_or(|&w| each(first, w));
+        }
+        let Some(mut pieces) = piece_bounds(first, last) else {
+            let mut all: Vec<(usize, u64)> = Vec::new();
+            for shard in 0..SHARDS {
+                all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
             }
+            all.sort_unstable();
+            return all.into_iter().all(|(p, w)| each(p, w));
+        };
+        let visit = |(from, to)| {
+            let s = self.read(shard_of(from));
+            s.written.range(from..to).all(|(&p, &w)| each(p, w))
+        };
+        if fast {
+            pieces.all(visit)
+        } else {
+            pieces.collect::<Vec<_>>().into_iter().all(visit)
         }
     }
 
@@ -231,15 +242,26 @@ impl Notes {
 /// The pieces of pages `[first, last)` in page order, each in one part;
 /// `None` for a range of more pieces than is worth walking (then each part
 /// is looked at once).
-fn pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
-    if first >= last {
-        return Some(Vec::new());
-    }
-    let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
-    if b - a >= 4 * SHARDS {
+fn piece_bounds(first: usize, last: usize) -> Option<impl Iterator<Item = (usize, usize)>> {
+    let a = first >> SHARD_SHIFT;
+    let end = if first < last { ((last - 1) >> SHARD_SHIFT) + 1 } else { a };
+    if end - a > 4 * SHARDS {
         return None;
     }
-    Some((a..=b).map(|piece| (first.max(piece << SHARD_SHIFT), last.min((piece + 1) << SHARD_SHIFT))).collect())
+    Some((a..end).map(move |piece| {
+        (first.max(piece << SHARD_SHIFT), if piece + 1 == end { last } else { (piece + 1) << SHARD_SHIFT })
+    }))
+}
+
+fn pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
+    piece_bounds(first, last).map(Iterator::collect)
+}
+
+/// Walk journal range bounds without allocating, and use a point lookup
+/// for a one-page range. The same shard locks protect the same notes.
+fn copy_journal_ranges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_JOURNAL_RANGES").is_some_and(|v| v == "1"))
 }
 
 /// Parts of [`Notes`] held ([`Notes::hold`]).
@@ -5660,6 +5682,28 @@ mod port7_tests {
     fn rng(seed: &mut u64, n: usize) -> usize {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (*seed >> 33) as usize % n.max(1)
+    }
+
+    #[test]
+    fn copy_journal_ranges_visit_the_same_notes_in_order() {
+        const P: usize = 1 << SHARD_SHIFT;
+        let mut notes = Notes::new();
+        for (page, write) in [(0, 1), (P - 1, 2), (P, 3), (P + 3, 4), (64 * P, 5), (300 * P, 6)] {
+            notes.note(page, WHOLE, write);
+        }
+        for (first, last) in [(0, 0), (3, 2), (0, 1), (1, 2), (P, P + 1), (P - 1, P + 1), (0, 65 * P), (0, 301 * P)] {
+            for stop_at in [0, 3, u64::MAX] {
+                let run = |fast| {
+                    let mut seen = Vec::new();
+                    let all = notes.each_with(first, last, |p, w| {
+                        seen.push((p, w));
+                        w < stop_at
+                    }, fast);
+                    (all, seen)
+                };
+                assert_eq!(run(true), run(false), "{first}..{last}, stop at {stop_at}");
+            }
+        }
     }
 
     /// The parts of a range, its pieces, and what is read of it a part at a
