@@ -34,13 +34,71 @@ Many more `VICTORY_*` switches come from upstream and merged forks. See the code
 
 ## Building
 
-The project is Rust, cross-compiled for Windows (`x86_64-pc-windows-msvc`) with `cargo xwin`:
+You need your own dump of the title's Xbox Series files. Nothing here provides it.
+
+**On Linux** (cross-compiled for Windows with [cargo-xwin](https://github.com/rust-cross/cargo-xwin)). You need Rust stable (rustup), LLVM with clang and lld, and `cargo install cargo-xwin`. The first build downloads the Windows SDK headers that xwin needs.
 
 ```bash
 cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p victory
+# -> target/x86_64-pc-windows-msvc/release/victory.exe
 ```
 
-Run it under Proton with vkd3d-proton. If an iGPU is present, select the dGPU with `VKD3D_FILTER_DEVICE_NAME`.
+**On Windows**, with Rust stable (MSVC toolchain) and the Visual Studio Build Tools:
+
+```powershell
+cargo build --locked --release -p victory
+# -> target\release\victory.exe
+```
+
+For logging and frame capture, build `--profile diag --features diagnostics` instead (slower).
+
+## Running
+
+1. **Point it at your files.** Copy `victory.example.toml` to `victory.toml` and set `game_dir`, or set `VICTORY_GAME_DIR`. Under Wine, paths are Windows-style: `Z:\home\you\game`.
+2. **Translate the shaders once per build:** `victory.exe shaders <game dir>`. It takes a few minutes. Shader translation depends on some settings (the RT ones below among them), so run it with the same settings you'll play with, and run it again when you change them.
+3. **Run:** `victory.exe run <game dir>\game_scarlett_master.exe --console series-x --execute` (or `--console series-s`; without `--execute` it stops after loading). At the player picker, press A (Enter on a keyboard) to resume your save.
+4. **Optional:** after a first run, `victory.exe warm --used` builds ahead the pipelines that run used, so later runs stutter less.
+
+The window title shows fps, ms per frame and draws per frame. The log prints a frame line every 5 seconds.
+
+### Linux (Proton)
+
+Use GE-Proton (vkd3d-proton included) and a dedicated prefix:
+
+```bash
+export STEAM_COMPAT_DATA_PATH=$HOME/victory-prefix
+export STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/.steam/steam
+export VKD3D_FILTER_DEVICE_NAME='RX 9070 XT'   # only if an iGPU is also present: your card's name
+PROTON=$HOME/.steam/root/compatibilitytools.d/GE-Proton<version>/proton
+"$PROTON" run victory.exe shaders 'Z:\path\to\game'
+"$PROTON" run victory.exe run 'Z:\path\to\game\game_scarlett_master.exe' --console series-x --execute
+```
+
+### Windows
+
+This is untested on Windows: run the same commands from a normal (not administrator) PowerShell window. Please [report how it goes](#contributing-and-contact).
+
+### Settings used for the results above
+
+Set these as environment variables before steps 2 and 3. **Ray tracing** (the title's own builder and traversal):
+
+```bash
+VICTORY_BVH_BUILDER=1 VICTORY_RT_MISS=0 VICTORY_PORT_CBV=0
+```
+
+**Raster only** (faster; RT light is replaced by a stand-in): `VICTORY_RT_MISS=1 VICTORY_PORT_CBV=1`.
+
+On top of either, our runs use:
+
+```bash
+VICTORY_HOLE_SKIP=1 VICTORY_PORT_GUARD=0 VICTORY_PLACED_ORDER=1 VICTORY_WC_NO_BACK=1 \
+VICTORY_WC_NO_BACK_MIN_KB=1024 VICTORY_WC_BAR=1 VICTORY_THIN_THREADS=6 VICTORY_STORE_BESIDE=1 \
+VICTORY_COPY_BESIDE=1 VICTORY_PORT_CONSTANTS=1 VICTORY_PORT_PRIVATE=1 VICTORY_FRAME_INTERVAL_MS=0 \
+VICTORY_REFRESH_NOALLOC=1 VICTORY_THIN=1 VICTORY_CARD_STEPS=2 VICTORY_RELAY=2 \
+VICTORY_UPSCALER=6 VICTORY_DISPLAY_MODE=1920x1080
+```
+
+Remove `VICTORY_FRAME_INTERVAL_MS=0` to keep the title's 30 fps cap. If something breaks, try without these extras first, then [open an issue](#contributing-and-contact) with the end of the log.
 
 ## Contributing and contact
 
