@@ -1,5 +1,7 @@
 # RT status: VIctory-based build on Linux / AMD (2026-11-29)
 
+> **Update 2026-11-29, 02:00: BVH compacted-size race fixed.** The title copies each new structure's compacted size out of the builder's slot in the same command list. The layer did that copy at submission, before the builder's size program had run, so the title got an older structure's size. Compaction copies then overran their room and corrupted the next structure. `VICTORY_BVH_SIZE_COPY` (port of VIctory-NVIDIA `1788f11`, now on with the builder) does those copies after the list has run. Series X RT, diag build, 5-minute runs alternating: **off 8.92 / 9.16 fps, on 14.55 / 19.66 fps**. The frame-time climb during a run is gone and the picture is unchanged. A hard-edged dark patch on one wall still appears in some launches, with or without the fix. The sections below predate the fix.
+
 ## The build
 
 - **What it is:** a private local fork of VIctory (Rust: HLE, shader translator to DXIL, D3D12 renderer), on the Marvisak/VIctory base. It includes merged changes from public forks (Vice-Tay, victory-rdna, DexNom's empty-slot BVH fix and others). It is not published.

@@ -12,17 +12,19 @@ This fork targets **Linux on AMD RDNA4**: Proton GE, vkd3d-proton (D3D12 → Vul
 |---|---|---|
 | Series S, raster | ~49 fps | 42–49 (CPU-bound) |
 | Series S, RT | 25.6 fps | 15–19 |
-| Series X, RT | 18.4 fps | 9–14 |
+| Series X, RT | 19.7 fps | 14–20 with `VICTORY_BVH_SIZE_COPY` (9–14 before) |
 
 - RT uses the title's own BVH builder and traversal, run as translated compute. The `image_bvh_intersect_ray` node test is emulated, because RADV has no hardware BVH intrinsic for this.
-- With RT on, the frame is GPU-bound: four traversal dispatches take ~70–78 of ~115 ms per frame on Series X.
+- With RT on, the frame is GPU-bound in the title's traversal passes.
+- **2026-11-29: the BVH compacted-size race is fixed** (`VICTORY_BVH_SIZE_COPY`, on with the builder). Series X RT went from ~9 to 14.6–19.7 fps, and the frame-time climb during a run is gone.
 
 Details, measurements and next steps: [docs/rt-status.md](docs/rt-status.md).
 
-## Switches added here (off by default)
+## Switches added here (off by default unless noted)
 
 | Switch | What it does |
 |---|---|
+| `VICTORY_BVH_SIZE_COPY` (on with `VICTORY_BVH_BUILDER=1`; `=0` off) | The title's copies of the builder's compacted sizes are done after their list has run, so they read the real size instead of an older structure's. Port of VIctory-NVIDIA `1788f11`. |
 | `VICTORY_FILL_PLACED_SOURCE=1` | A constants fill behind a copy from CPU upload memory reads the copy's source. This removes a ~24 ms/frame CPU wait with RT on. |
 | `VICTORY_BVH_INVERTED_MISS=1` | The emulated node test misses inverted boxes on valid children, as RDNA2 hardware does. |
 | `VICTORY_BVH_HW_EXACT=1` | Node test following measured RDNA2 rules: plane choice by direction sign, NaN handling, sort order, triangle facing. |
