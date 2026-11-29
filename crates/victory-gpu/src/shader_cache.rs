@@ -101,6 +101,8 @@ fn build() -> [u8; 32] {
             "VICTORY_RT_MISS",
             // Whether an inverted box on a valid child misses.
             "VICTORY_BVH_INVERTED_MISS",
+            // Whether the node test uses the measured RDNA2 rules.
+            "VICTORY_BVH_HW_EXACT",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }

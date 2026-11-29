@@ -15,7 +15,7 @@
 //! through the directory, which is only checked to lower and validate.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
-use super::lower::intersect::TEST_MEMORY;
+use super::lower::intersect::{TEST_HW_EXACT, TEST_MEMORY};
 use super::{HostShader, lower, validator};
 use crate::bvh::{self, Ray, tests as nodes};
 use crate::native::{
@@ -354,6 +354,32 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
         triangle_nodes.push((s.add(nodes::triangles(&v, 9), 16), 0));
     }
     let mut cases: Vec<Case> = Vec::new();
+    // Valid inverted children in both encodings, plus directed cases for
+    // partial NaNs, signed parallel faces and tied keys.
+    let special = [
+        empty[1],
+        [65504.0, 65504.0, 65504.0, -65504.0, -65504.0, -65504.0],
+        [f32::NAN, -1.0, -1.0, 20.0, 1.0, 1.0],
+        lined[1],
+    ];
+    for (kind, node, size) in [(4, nodes::box16(ids, special), 16), (5, nodes::box32(ids, special), 32)] {
+        let n = s.add(node, size);
+        for y in [-1.0, 1.0, 1.5] {
+            for parallel in [-0.0, 0.0] {
+                let ray = Ray::new([0.0, y, 0.0], [1.0, parallel, 0.0], 100.0);
+                cases.push(Some((n, kind, ray)));
+            }
+        }
+    }
+    let slab = |x| [x, -1.0, -1.0, 4.0, 1.0, 1.0];
+    let ties = s.add(nodes::box32(ids, [slab(-1.0), slab(1.0), slab(1.0), slab(-3.0)]), 32);
+    cases.push(Some((ties, 5, Ray::new([0.0; 3], [1.0, 0.0, 0.0], 8.0))));
+    let odd = s.add(nodes::triangles(&front, 6), 16);
+    let mut ray = Ray::new([0.5, 0.0, 0.0], [0.0, 0.0, 2.0], 0.5);
+    ray.inverse[2] = 0.0;
+    cases.push(Some((odd, 0, ray)));
+    ray.inverse[2] = f32::NAN;
+    cases.push(Some((odd, 0, ray)));
     // Rays of the reference's tests against the lined-up boxes.
     for &(n, kind) in &box_nodes[..2] {
         for (origin, direction, extent) in [
@@ -475,9 +501,9 @@ fn buffer(scene: &Scene, batch: &[Case], base: u64) -> Vec<u32> {
     data
 }
 
-fn expected(scene: &Scene, case: &Case, sort: bool) -> [u32; 4] {
+fn expected(scene: &Scene, case: &Case, sort: bool, mode: bvh::NodeTest) -> [u32; 4] {
     match case {
-        Some((n, kind, ray)) => bvh::intersect(&scene.node(*n), *kind, ray, sort),
+        Some((n, kind, ray)) => bvh::intersect_with(&scene.node(*n), *kind, ray, sort, mode),
         None => BEFORE,
     }
 }
@@ -503,13 +529,23 @@ impl Drop for Memory {
 /// the reference. `pointers` is what node pointers count from, in bytes
 /// before the first node.
 fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
-    let (shader, res) = build(wide, descriptor).expect("the program lowers");
+    for hw_exact in [false, true] {
+        let mode = bvh::NodeTest { hw_exact, ..bvh::NodeTest::configured() };
+        run_in_mode(wide, descriptor, pointers, sort, mode);
+    }
+}
+
+fn run_in_mode(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool, mode: bvh::NodeTest) {
+    let previous = TEST_HW_EXACT.replace(Some(mode.hw_exact));
+    let built = build(wide, descriptor);
+    TEST_HW_EXACT.set(previous);
+    let (shader, res) = built.expect("the program lowers");
     assert_eq!(res.bvh.len(), 1);
     let (scene, batches) = scene();
     // The reference must see a bit of everything, or the comparison
     // proves little.
     let all: Vec<&Case> = batches.iter().flatten().collect();
-    let results: Vec<[u32; 4]> = all.iter().map(|c| expected(&scene, c, sort)).collect();
+    let results: Vec<[u32; 4]> = all.iter().map(|c| expected(&scene, c, sort, mode)).collect();
     let boxes = |hits: usize| {
         all.iter()
             .zip(&results)
@@ -523,7 +559,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
         all.iter()
             .zip(&results)
             .filter(|(c, r)| {
-                matches!(c, Some((_, 0..=3, _))) && (r[0] != f32::INFINITY.to_bits()) == hit
+                matches!(c, Some((_, 0..=3, _))) && f32::from_bits(r[0]).is_finite() == hit
             })
             .count()
     };
@@ -538,7 +574,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
     // Sorting must matter to some case, or the unsorted run proves nothing.
     assert!(
         all.iter()
-            .any(|c| expected(&scene, c, true) != expected(&scene, c, false)),
+            .any(|c| expected(&scene, c, true, mode) != expected(&scene, c, false, mode)),
         "no case tells sorted from unsorted"
     );
     let _one = super::valu_tests::ONE_AT_A_TIME
@@ -576,7 +612,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
             for t in 0..THREADS as usize {
                 let case = batch.get(t).copied().flatten();
                 let want = match batch.get(t) {
-                    Some(c) => expected(&scene, c, sort),
+                    Some(c) => expected(&scene, c, sort, mode),
                     // A thread past the batch: its record is zeros, so it
                     // is masked out.
                     None => BEFORE,
@@ -585,7 +621,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
                 assert_eq!(
                     got,
                     want,
-                    "{label}, batch {b} thread {t}: {case:x?}\n got {:x?} = {:?}\nwant {:x?} = {:?}",
+                    "{label}, {mode:?}, batch {b} thread {t}: {case:x?}\n got {:x?} = {:?}\nwant {:x?} = {:?}",
                     got,
                     got.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>(),
                     want,

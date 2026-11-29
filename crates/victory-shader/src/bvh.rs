@@ -52,7 +52,7 @@
 //! the hit distance's numerator, its denominator, and the numerators of I
 //! and J over the same denominator, as floats. The denominator is positive
 //! for a triangle whose vertices run clockwise seen from the ray's origin
-//! in a left-handed coordinate system. A miss returns +infinity, 1.0, 0, 0.
+//! in a left-handed coordinate system. The default miss is +infinity, 1.0, 0, 0.
 //! The ray's extent is not tested for triangles.
 //!
 //! # Where this comes from
@@ -62,11 +62,10 @@
 //! driver for this GPU family (box test and sorting network as there; the
 //! triangle test is the watertight one it uses, Woop, Benthin and Wald,
 //! JCGT 2013), and agree with what the title's own structure
-//! builder writes and its trace programs read. Not known from either: how
-//! the console rounds, which of two boxes entered at the same distance it
-//! returns first, and what it returns for a ray exactly through an edge
-//! (here: a hit in both triangles of the edge) or for kinds 6 and 7 (here:
-//! a triangle miss; the title's programs do not read it).
+//! builder writes and its trace programs read. The optional hardware path
+//! follows the RX 6900 XT box probes (Leonida SHADER-650) and the RX 6800
+//! triangle probes (Leonida docs/bvh.md §7). Both modes currently accept
+//! shared edges on both triangles and return a triangle miss for kinds 6/7.
 
 /// The result dword for a box the ray misses, or a child that is not there.
 pub const NONE: u32 = 0xffff_ffff;
@@ -77,6 +76,33 @@ pub const TRIANGLE_VERTICES: [[u32; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [
 
 /// Descriptor dword 1: boxes are returned nearest first.
 pub const BOX_SORT: u32 = 1 << 31;
+
+/// Translation switches for a single node test.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NodeTest {
+    pub hw_exact: bool,
+    pub inverted_miss: bool,
+}
+
+impl NodeTest {
+    pub(crate) fn configured() -> Self {
+        Self {
+            hw_exact: crate::emit::bvh_hw_exact(),
+            inverted_miss: crate::emit::bvh_inverted_miss(),
+        }
+    }
+
+    pub(crate) fn sort_pairs(self) -> [(usize, usize); 5] {
+        // RX 6900 XT, Leonida SHADER-650: these five strict exchanges
+        // reproduced all 88 measured tie orders.
+        if self.hw_exact {
+            [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)]
+        } else {
+            [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)]
+        }
+    }
+}
+
 /// Descriptor dword 3: triangles return the numerators of I and J (clear:
 /// a triangle id and a hit status, which nothing here produces).
 pub const RETURN_BARYCENTRICS: u32 = 1 << 24;
@@ -123,10 +149,28 @@ pub fn node_address(word0: u32, word1: u32, pointer: u64) -> u64 {
 /// of this `kind`, with box sorting as `sort` says and the triangle return
 /// mode set.
 pub fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4] {
+    intersect_with(words, kind, ray, sort, NodeTest::configured())
+}
+
+/// Test a decoded node with explicit translation switches.
+pub fn intersect_with(
+    words: &[u32; 28],
+    kind: u32,
+    ray: &Ray,
+    sort: bool,
+    mode: NodeTest,
+) -> [u32; 4] {
     match kind & 7 {
-        4 => boxes(&children(words), &boxes16(words), ray, sort),
-        5 => boxes(&children(words), &boxes32(words), ray, sort),
-        k @ 0..=3 => triangle(&triangle_vertices(words, k), ray).map(f32::to_bits),
+        4 => boxes_in_mode(&children(words), &boxes16(words), ray, sort, mode),
+        5 => boxes_in_mode(&children(words), &boxes32(words), ray, sort, mode),
+        k @ 0..=3 if mode.hw_exact => {
+            // RX 6800 (Leonida bvh_tri_probe): the ID selects output weights
+            // after testing the slot's native winding. Selectors 0 and 3 both pick U.
+            let p = read_vertices(words, k, [0, 1, 2]);
+            let id = words[15] >> (8 * k);
+            triangle_with(&p, ray, Some([id & 3, (id >> 2) & 3])).map(f32::to_bits)
+        }
+        k @ 0..=3 => triangle_with(&triangle_vertices(words, k), ray, None).map(f32::to_bits),
         _ => MISS.map(f32::to_bits),
     }
 }
@@ -168,7 +212,11 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
     // what this arithmetic lands on (a vertex of the node), as the emitted
     // code does.
     let first = 3u32.wrapping_sub(i).wrapping_sub(j) & 3;
-    [first, i, j].map(|n| {
+    read_vertices(words, k, [first, i, j])
+}
+
+fn read_vertices(words: &[u32; 28], k: u32, slots: [u32; 3]) -> [[f32; 3]; 3] {
+    slots.map(|n| {
         let vertex = (vertex_map(k) >> (4 * n) & 0xf) as usize;
         std::array::from_fn(|c| f32::from_bits(words[3 * vertex + c]))
     })
@@ -178,19 +226,34 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
 /// the others; sorted by entry distance when `sort`, in child order
 /// otherwise.
 pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
-    boxes_with(children, boxes, ray, sort, crate::emit::bvh_inverted_miss())
+    boxes_in_mode(children, boxes, ray, sort, NodeTest::configured())
 }
 
 /// [`boxes`], with `inverted_miss` saying whether a box with its minimum
 /// above its maximum on an axis misses on a valid child too
 /// (`VICTORY_BVH_INVERTED_MISS`; a NaN bound is not inverted).
 pub fn boxes_with(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool, inverted_miss: bool) -> [u32; 4] {
+    boxes_in_mode(children, boxes, ray, sort, NodeTest { inverted_miss, ..NodeTest::default() })
+}
+
+fn boxes_in_mode(
+    children: &[u32; 4],
+    boxes: &[[f32; 6]; 4],
+    ray: &Ray,
+    sort: bool,
+    mode: NodeTest,
+) -> [u32; 4] {
     // An infinite inverse (a direction component of 0) would turn an
     // origin exactly on a box's face into a NaN. (Maximum then minimum, as
     // the emitted code: a NaN becomes the lower bound, where `clamp` would
     // keep it.)
     #[allow(clippy::manual_clamp)]
-    let inverse = ray.inverse.map(|x| x.max(-f32::MAX).min(f32::MAX));
+    let inverse = if mode.hw_exact {
+        // RX 6900 XT, Leonida SHADER-650: keep the supplied infinities.
+        ray.inverse
+    } else {
+        ray.inverse.map(|x| x.max(-f32::MAX).min(f32::MAX))
+    };
     let mut ids = [NONE; 4];
     let mut distances = [f32::INFINITY; 4];
     for (n, b) in boxes.iter().enumerate() {
@@ -198,23 +261,28 @@ pub fn boxes_with(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: b
         for a in 0..3 {
             let low = (b[a] - ray.origin[a]) * inverse[a];
             let high = (b[3 + a] - ray.origin[a]) * inverse[a];
-            near[a] = low.min(high);
-            far[a] = low.max(high);
+            // SHADER-650: select by inverse direction before the reductions.
+            // DXIL has no per-op RTZ for fsub/fmul. Both models keep plain f32.
+            (near[a], far[a]) = if mode.hw_exact {
+                if inverse[a] >= 0.0 { (low, high) } else { (high, low) }
+            } else {
+                (low.min(high), low.max(high))
+            };
         }
         let enter = near[0].max(near[1]).max(near[2]);
         let leave = far[0].min(far[1]).min(far[2]);
-        // A box whose minimum x is NaN is switched off. A child that is not
-        // there may have inverted infinite bounds, which every ray enters at
-        // minus infinity: it would be first of the sorted children and end
-        // the walk before them (DexNom/VIctory bc3cd4b0).
-        let inverted = inverted_miss && (0..3).any(|a| b[a] > b[3 + a]);
-        if children[n] != NONE && !b[0].is_nan() && !inverted && leave >= enter.max(0.0) && enter < ray.extent {
+        // Each f32 min/max ignores one NaN and returns NaN for two.
+        // Thus the ordered comparisons reject either completely NaN side.
+        // The default RADV fallback treats a NaN min-x as inactive.
+        let active = mode.hw_exact || !b[0].is_nan();
+        let inverted = mode.inverted_miss && (0..3).any(|a| b[a] > b[3 + a]);
+        if children[n] != NONE && active && !inverted && leave >= enter.max(0.0) && enter < ray.extent {
             ids[n] = children[n];
-            distances[n] = enter;
+            distances[n] = if mode.hw_exact { enter.max(0.0) } else { enter };
         }
     }
     if sort {
-        for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+        for (a, b) in mode.sort_pairs() {
             if distances[b] < distances[a] {
                 distances.swap(a, b);
                 ids.swap(a, b);
@@ -228,12 +296,30 @@ pub fn boxes_with(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: b
 pub const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
 
 /// The triangle test: the hit distance's numerator, the denominator, and
-/// the numerators of the weights of vertices 1 and 2; [`MISS`] otherwise.
+/// the numerators of the weights of vertices 1 and 2. The default path
+/// returns [`MISS`] on a miss. Hardware mode preserves the last three
+/// words on an ordinary geometric miss.
 /// Watertight: the vertices are sheared so the ray runs along its largest
 /// axis, and the signs of the three edge functions decide, so a ray
 /// between two triangles that share an edge cannot miss both. Any NaN
 /// misses, and so does a triangle seen edge-on.
 pub fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
+    let selectors = crate::emit::bvh_hw_exact().then_some([1, 2]);
+    triangle_with(p, ray, selectors)
+}
+
+// Leonida RX 6800 triangle probes (docs/bvh.md §7): a direction-based
+// shear gives all four words a common |dominant direction| cubed scale.
+fn triangle_with(p: &[[f32; 3]; 3], ray: &Ray, selectors: Option<[u32; 2]>) -> [f32; 4] {
+    // Leonida RX 6800 probes: reject NaN ray operands and infinite origins.
+    // The supplied inverse otherwise plays no part in the hardware shear.
+    if selectors.is_some()
+        && (!ray.origin.iter().all(|x| x.is_finite())
+            || ray.extent.is_nan()
+            || ray.direction.iter().chain(&ray.inverse).any(|x| x.is_nan()))
+    {
+        return MISS;
+    }
     let d = ray.direction;
     let size = d.map(f32::abs);
     // The largest axis, and the other two in an order that keeps the
@@ -249,15 +335,23 @@ pub fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
     if d[kz] < 0.0 {
         std::mem::swap(&mut kx, &mut ky);
     }
-    let sz = ray.inverse[kz];
-    let (sx, sy) = (d[kx] * sz, d[ky] * sz);
+    let (sx, sy, sz) = if selectors.is_some() {
+        (d[kx], d[ky], d[kz])
+    } else {
+        let sz = ray.inverse[kz];
+        (d[kx] * sz, d[ky] * sz, sz)
+    };
     let sheared = |v: &[f32; 3]| {
         let r = [
             v[0] - ray.origin[0],
             v[1] - ray.origin[1],
             v[2] - ray.origin[2],
         ];
-        (r[kx] - sx * r[kz], r[ky] - sy * r[kz], sz * r[kz])
+        if selectors.is_some() {
+            (sz * r[kx] - sx * r[kz], sz * r[ky] - sy * r[kz], r[kz])
+        } else {
+            (r[kx] - sx * r[kz], r[ky] - sy * r[kz], sz * r[kz])
+        }
     };
     let (ax, ay, az) = sheared(&p[0]);
     let (bx, by, bz) = sheared(&p[1]);
@@ -269,8 +363,21 @@ pub fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
     let before = u > 0.0 || v > 0.0 || w > 0.0;
     let det = u + (v + w);
     let t = (u * az + v * bz) + w * cz;
+    let t = if selectors.is_some() && d[kz] < 0.0 { -t } else { t };
     let ahead = det > 0.0 && t >= 0.0 || det < 0.0 && t <= 0.0;
-    if !(behind && before) && ahead {
+    let hit = !(behind && before) && ahead;
+    if let Some([i, j]) = selectors {
+        let scale = size[kz];
+        let denom = det * scale;
+        if denom == 0.0 || !denom.is_finite() {
+            return MISS;
+        }
+        let weights = [u, v, w, u];
+        // Ordinary misses retain the denominator and weight numerators.
+        let t = if hit { t } else { f32::INFINITY.copysign(denom) };
+        return [t, denom, weights[i as usize] * scale, weights[j as usize] * scale];
+    }
+    if hit {
         [t, det, v, w]
     } else {
         MISS
@@ -297,6 +404,134 @@ pub fn half_to_f32(h: u16) -> f32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    const HARDWARE: NodeTest = NodeTest {
+        hw_exact: true,
+        inverted_miss: false,
+    };
+
+    // Older fixtures specify the default translation, even in an opt-in test process.
+    fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4] {
+        intersect_with(words, kind, ray, sort, NodeTest::default())
+    }
+
+    #[test]
+    fn hardware_rejects_valid_inverted_sentinels_in_both_box_widths() {
+        let inverted = |m: f32| [m, m, m, -m, -m, -m];
+        let bounds = [inverted(f32::INFINITY), UNIT, inverted(65504.0), UNIT];
+        let ids = [8, 16, 24, NONE];
+        assert_eq!(boxes16(&box16(ids, bounds)), bounds);
+        for (kind, node) in [(4, box16(ids, bounds)), (5, box32(ids, bounds))] {
+            for d in [1.0, -1.0] {
+                let ray = Ray::new([0.0; 3], [d; 3], 10.0);
+                assert_eq!(intersect_with(&node, kind, &ray, true, HARDWARE), [16, NONE, NONE, NONE]);
+                assert_eq!(intersect(&node, kind, &ray, false), [8, 16, 24, NONE]);
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_accepts_the_measured_rounded_inversion() {
+        let node = box32([8, NONE, NONE, NONE], [[1.0, -1.0, -1.0, 0.0, 1.0, 1.0]; 4]);
+        let ray = Ray::new([-33554432.0, 0.0, 0.0], [1.0, 0.0, 0.0], f32::INFINITY);
+        assert_eq!(intersect_with(&node, 5, &ray, true, HARDWARE)[0], 8);
+        let both = NodeTest { inverted_miss: true, ..HARDWARE };
+        assert_eq!(intersect_with(&node, 5, &ray, true, both), [NONE; 4]);
+    }
+
+    #[test]
+    fn hardware_skips_each_nan_plane_independently() {
+        let ids = [8, 16, 24, 32];
+        for a in 0..3 {
+            for d in [1.0, -1.0] {
+                let mut ray = Ray::new([0.0; 3], [d; 3], 100.0);
+                ray.origin[a] = -8.0 * d;
+                let mut near_open = UNIT;
+                let mut far_open = UNIT;
+                near_open[a + if d > 0.0 { 0 } else { 3 }] = f32::NAN;
+                far_open[a + if d > 0.0 { 3 } else { 0 }] = f32::NAN;
+                let node = box32(ids, [near_open, far_open, UNIT, OFF]);
+                assert_eq!(intersect_with(&node, 5, &ray, false, HARDWARE), [8, NONE, NONE, NONE]);
+                ray.origin[a] = 8.0 * d;
+                assert_eq!(intersect_with(&node, 5, &ray, false, HARDWARE), [NONE, 16, NONE, NONE]);
+            }
+        }
+        let n = f32::NAN;
+        let bounds = [
+            [n, n, n, 1.0, 1.0, 1.0],
+            [-1.0, -1.0, -1.0, n, n, n],
+            OFF,
+            UNIT,
+        ];
+        for (kind, node) in [(4, box16(ids, bounds)), (5, box32(ids, bounds))] {
+            for d in [1.0, -1.0] {
+                let ray = Ray::new([0.0; 3], [d; 3], 100.0);
+                assert_eq!(
+                    intersect_with(&node, kind, &ray, false, HARDWARE),
+                    [NONE, NONE, NONE, 32],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_parallel_rays_hit_either_face_and_miss_outside() {
+        let ids = [8, NONE, NONE, NONE];
+        for (kind, node) in [(4, box16(ids, [UNIT; 4])), (5, box32(ids, [UNIT; 4]))] {
+            for parallel in [0.0, -0.0] {
+                for (y, want) in [(-1.0, 8), (1.0, 8), (-1.5, NONE), (1.5, NONE)] {
+                    let ray = Ray::new([-5.0, y, 0.0], [1.0, parallel, 0.0], 8.0);
+                    assert_eq!(intersect_with(&node, kind, &ray, false, HARDWARE)[0], want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_box_accepts_tangency_and_retains_the_strict_extent_cutoff() {
+        // Enter the x slab just as the ray leaves the y slab.
+        let node = box32([8, NONE, NONE, NONE], [[1.0, -1.0, -1.0, 2.0, 1.0, 1.0]; 4]);
+        let mut ray = Ray::new([0.0; 3], [1.0, 1.0, 0.0], 1.0);
+        assert_eq!(intersect_with(&node, 5, &ray, true, HARDWARE), [NONE; 4]);
+        ray.extent = 1.0f32.next_up();
+        assert_eq!(intersect_with(&node, 5, &ray, true, HARDWARE)[0], 8);
+    }
+
+    #[test]
+    fn hardware_sort_clamps_inside_entries_and_uses_the_measured_tie_order() {
+        let slab = |x| [x, -1.0, -1.0, 4.0, 1.0, 1.0];
+        let node = box32([8, 16, 24, 32], [slab(-1.0), slab(1.0), slab(1.0), slab(-3.0)]);
+        let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 8.0);
+        assert_eq!(intersect_with(&node, 5, &ray, true, HARDWARE), [8, 32, 24, 16]);
+        assert_eq!(intersect_with(&node, 5, &ray, false, HARDWARE), [8, 16, 24, 32]);
+        assert_eq!(intersect(&node, 5, &ray, true), [32, 8, 16, 24]);
+    }
+
+    #[test]
+    fn hardware_triangle_keeps_native_winding_scale_and_geometric_miss_words() {
+        let mut ray = Ray::new([0.5, 0.0, 0.0], [0.0, 0.0, 2.0], 0.5);
+        ray.inverse[2] = 0.0;
+        let words = |id, r: &Ray| intersect_with(&triangles(&TRIANGLE, id), 0, r, true, HARDWARE).map(f32::from_bits);
+        assert_eq!(words(9, &ray), [320.0, 128.0, 48.0, 16.0]);
+        assert_eq!(words(6, &ray), [320.0, 128.0, 16.0, 48.0]);
+        assert_eq!(words(3, &ray), [320.0, 128.0, 64.0, 64.0]);
+        ray.origin[2] = 5.0;
+        assert_eq!(words(6, &ray)[0], 0.0);
+        ray.origin[2] = 6.0;
+        assert_eq!(words(6, &ray), [f32::INFINITY, 128.0, 16.0, 48.0]);
+        ray.direction[2] = -2.0;
+        ray.origin[2] = 0.0;
+        assert_eq!(words(6, &ray), [f32::NEG_INFINITY, -128.0, -16.0, -48.0]);
+        let good = Ray::new([0.5, 0.0, 0.0], [0.0, 0.0, 2.0], 0.5);
+        for invalid in [
+            Ray { extent: f32::NAN, ..good },
+            Ray { origin: [f32::INFINITY, 0.0, 0.0], ..good },
+            Ray { direction: [0.0, f32::NAN, 2.0], ..good },
+            Ray { inverse: [f32::NAN, 0.0, 0.5], ..good },
+        ] {
+            assert_eq!(words(9, &invalid), MISS);
+        }
+    }
 
     /// With `VICTORY_BVH_INVERTED_MISS` an inverted box on a valid child
     /// misses; without it every ray enters it first.
@@ -327,6 +562,15 @@ pub(crate) mod tests {
 
     /// The smallest 16-bit float not below `x` (`up`) or not above it.
     pub(crate) fn f32_to_half(x: f32, up: bool) -> u16 {
+        if x.is_nan() {
+            return 0x7e00;
+        }
+        if x.is_infinite() {
+            return if x.is_sign_negative() { 0xfc00 } else { 0x7c00 };
+        }
+        if x == 0.0 {
+            return (x.to_bits() >> 16) as u16;
+        }
         let mut best: Option<u16> = None;
         for h in 0..=0xffffu16 {
             let f = half_to_f32(h);

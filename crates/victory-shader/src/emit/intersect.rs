@@ -39,6 +39,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, windows))]
+thread_local! {
+    pub(in crate::emit) static TEST_HW_EXACT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -104,6 +110,8 @@ impl<'a> Lower<'a> {
             .find(|n| n.0 == site)
             .map(|n| n.1)
             .ok_or("an untracked ray-tracing structure")?;
+        // Title-memory descriptors retain word1, including the ISA table 49
+        // growth field (bits 30:23). Its intersection stage is unmeasured.
         let (sort, barycentrics) = match nodes {
             BvhNodes::Resource => (true, true),
             BvhNodes::Memory { word1, word3 } => (
@@ -205,11 +213,17 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let mode = bvh::NodeTest::configured();
+        #[cfg(all(test, windows))]
+        let mode = bvh::NodeTest {
+            hw_exact: TEST_HW_EXACT.get().unwrap_or(mode.hw_exact),
+            ..mode
+        };
+        let boxes = self.bvh_boxes(at, kind, &ray, sort, mode);
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
+        let triangle = self.bvh_triangle(at, kind, &ray, mode.hw_exact);
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
@@ -346,7 +360,7 @@ impl<'a> Lower<'a> {
 
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
-    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
+    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool, mode: bvh::NodeTest) -> [V; 4] {
         let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
         let k5 = self.s.m.i32(5);
@@ -367,7 +381,8 @@ impl<'a> Lower<'a> {
         let wide_block = self.cur;
         self.s.m.terminate(wide_block, Term::Br(join));
         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
-        // of a dword first.
+        // of a dword first. The RADV encoder rounds outward on write.
+        // Widen the stored endpoints exactly in both modes.
         self.cur = half_block;
         let words = self.bvh_node_words(at, None, 16, 12);
         let f32t = self.s.t.f32;
@@ -412,21 +427,26 @@ impl<'a> Lower<'a> {
                 .set_phi(phi, vec![(floats[n], wide_block), (halves[n], half_block)]);
             coords.push(phi);
         }
-        // The inverse direction held finite ([`bvh::boxes`]).
-        let (most, least) = (
-            self.s.m.f32(f32::MAX.to_bits()),
-            self.s.m.f32((-f32::MAX).to_bits()),
-        );
-        let inverse = ray.inverse.map(|x| {
-            let x = self.binary(35, x, least);
-            self.binary(36, x, most)
-        });
+        // RX 6900 XT, Leonida SHADER-650: retain infinite inverse directions.
+        let inverse = if mode.hw_exact {
+            ray.inverse
+        } else {
+            let (most, least) = (
+                self.s.m.f32(f32::MAX.to_bits()),
+                self.s.m.f32((-f32::MAX).to_bits()),
+            );
+            ray.inverse.map(|x| {
+                let x = self.binary(35, x, least);
+                self.binary(36, x, most)
+            })
+        };
         let c = join;
         let (none, infinity, fzero) = (
             self.s.m.i32(bvh::NONE),
             self.s.m.f32(f32::INFINITY.to_bits()),
             self.s.m.f32(0),
         );
+        let forward = mode.hw_exact.then(|| inverse.map(|x| self.s.m.cmp(c, pred::OGE, x, fzero)));
         let mut ids = [none; 4];
         let mut distances = [infinity; 4];
         for n in 0..4 {
@@ -437,27 +457,41 @@ impl<'a> Lower<'a> {
                 let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
                 let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
                 let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
-                near[a] = self.binary(36, low, high);
-                far[a] = self.binary(35, low, high);
+                // SHADER-650 selects by direction. DXIL fsub/fmul have no
+                // RTZ rounding operand; use the same ordinary f32 as bvh.rs.
+                (near[a], far[a]) = if let Some(forward) = forward {
+                    (
+                        self.s.m.select(c, forward[a], low, high),
+                        self.s.m.select(c, forward[a], high, low),
+                    )
+                } else {
+                    (self.binary(36, low, high), self.binary(35, low, high))
+                };
             }
             let enter = self.binary(35, near[0], near[1]);
             let enter = self.binary(35, enter, near[2]);
             let leave = self.binary(36, far[0], far[1]);
             let leave = self.binary(36, leave, far[2]);
             let from = self.binary(35, enter, fzero);
-            // Ordered compares: a NaN anywhere is a miss.
+            // DXIL FMax/FMin skip one NaN, including a 0 * infinity face.
+            // An entirely NaN side survives the reduction and fails through
+            // or before (the latter uses the raw entry, before clamping).
             let through = self.s.m.cmp(c, pred::OGE, leave, from);
             let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
-            let off = self.is_nan_f32(bx[0]);
-            let on = self.s.m.bool(true);
-            let on = self.s.m.bin(c, Bin::Xor, off, on);
+            let active = if mode.hw_exact {
+                None
+            } else {
+                let off = self.is_nan_f32(bx[0]);
+                let on = self.s.m.bool(true);
+                Some(self.s.m.bin(c, Bin::Xor, off, on))
+            };
             let hit = self.s.m.bin(c, Bin::And, through, before);
-            let hit = self.s.m.bin(c, Bin::And, hit, on);
+            let hit = active.map_or(hit, |on| self.s.m.bin(c, Bin::And, hit, on));
             let child = self.s.m.cmp(c, pred::NE, children[n], none);
             let hit = self.s.m.bin(c, Bin::And, hit, child);
             // An inverted box on a valid child misses (`VICTORY_BVH_INVERTED_MISS`;
             // ordered compares: a NaN bound does not count as inverted).
-            let hit = if crate::emit::bvh_inverted_miss() {
+            let hit = if mode.inverted_miss {
                 let mut inverted = self.s.m.bool(false);
                 for a in 0..3 {
                     let up = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
@@ -474,10 +508,11 @@ impl<'a> Lower<'a> {
                 None => hit,
             };
             ids[n] = self.s.m.select(c, hit, children[n], none);
-            distances[n] = self.s.m.select(c, hit, enter, infinity);
+            let key = if mode.hw_exact { from } else { enter };
+            distances[n] = self.s.m.select(c, hit, key, infinity);
         }
         if sort {
-            for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+            for (a, b) in mode.sort_pairs() {
                 let swap = self.s.m.cmp(c, pred::OLT, distances[b], distances[a]);
                 let (da, db) = (distances[a], distances[b]);
                 distances[a] = self.s.m.select(c, swap, db, da);
@@ -492,7 +527,7 @@ impl<'a> Lower<'a> {
 
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
     /// four result dwords, made in the current block.
-    fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
+    fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray, exact: bool) -> [V; 4] {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         // The triangle's byte of the dword at byte 60: which of its
@@ -504,11 +539,17 @@ impl<'a> Lower<'a> {
         let i = self.s.m.bin(c, Bin::And, id, k3);
         let j = self.s.m.bin(c, Bin::LShr, id, k2);
         let j = self.s.m.bin(c, Bin::And, j, k3);
-        let first = self.s.m.bin(c, Bin::Sub, k3, i);
-        let first = self.s.m.bin(c, Bin::Sub, first, j);
-        let first = self.s.m.bin(c, Bin::And, first, k3);
-        // The node's vertices the triangle is made of, four bits each.
+        // RX 6800, Leonida bvh_tri_probe: intersect the slot in native
+        // winding; the ID selects weight numerators only after intersection.
+        let first = if exact {
+            None
+        } else {
+            let first = self.s.m.bin(c, Bin::Sub, k3, i);
+            let first = self.s.m.bin(c, Bin::Sub, first, j);
+            Some(self.s.m.bin(c, Bin::And, first, k3))
+        };
         let (k0, k1) = (k(self, 0), k(self, 1));
+        let slots = first.map_or([k0, k1, k2], |first| [first, i, j]);
         let maps: [V; 4] = std::array::from_fn(|n| k(self, bvh::vertex_map(n as u32)));
         let (is0, is1, is2) = (
             self.s.m.cmp(c, pred::EQ, kind, k0),
@@ -519,7 +560,7 @@ impl<'a> Lower<'a> {
         let map = self.s.m.select(c, is1, maps[1], map);
         let map = self.s.m.select(c, is0, maps[0], map);
         let mut p = Vec::with_capacity(3);
-        for n in [first, i, j] {
+        for n in slots {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
@@ -563,17 +604,24 @@ impl<'a> Lower<'a> {
             ]
         };
         let d = axes(self, ray.direction);
-        let sz = pick(self, ray.inverse, 0);
-        let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
-        let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
+        // RX 6800 (Leonida docs/bvh.md §7): direction-derived shear.
+        // Cross-multiplying scales each edge by dz² and avoids a reciprocal.
+        let (sx, sy, sz) = if exact {
+            (d[0], d[1], dz)
+        } else {
+            let sz = pick(self, ray.inverse, 0);
+            (self.s.m.bin(c, Bin::Mul, d[0], sz), self.s.m.bin(c, Bin::Mul, d[1], sz), sz)
+        };
         let mut sheared = Vec::with_capacity(3);
         for r in p {
             let r = axes(self, r);
             let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
-            let x = self.s.m.bin(c, Bin::Sub, r[0], x);
+            let rx = if exact { self.s.m.bin(c, Bin::Mul, dz, r[0]) } else { r[0] };
+            let x = self.s.m.bin(c, Bin::Sub, rx, x);
             let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
-            let y = self.s.m.bin(c, Bin::Sub, r[1], y);
-            let z = self.s.m.bin(c, Bin::Mul, sz, r[2]);
+            let ry = if exact { self.s.m.bin(c, Bin::Mul, dz, r[1]) } else { r[1] };
+            let y = self.s.m.bin(c, Bin::Sub, ry, y);
+            let z = if exact { r[2] } else { self.s.m.bin(c, Bin::Mul, sz, r[2]) };
             sheared.push((x, y, z));
         }
         let [(ax, ay, az), (bx, by, bz), (cx, cy, cz)] = sheared[..] else {
@@ -606,6 +654,15 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bin(c, Bin::Add, t, t2);
         let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
         let t = self.s.m.bin(c, Bin::Add, t, t2);
+        let t = if exact {
+            let bits = self.as_int(t);
+            let sign = self.s.m.i32(1 << 31);
+            let flipped = self.s.m.bin(c, Bin::Xor, bits, sign);
+            let flipped = self.as_float(flipped);
+            self.s.m.select(c, backwards, flipped, t)
+        } else {
+            t
+        };
         // The distance is not negative: the numerator has the
         // denominator's sign (or is 0). Ordered compares: a denominator
         // of 0 or a NaN is a miss.
@@ -618,7 +675,49 @@ impl<'a> Lower<'a> {
         let ahead = self.s.m.bin(c, Bin::Or, front, back);
         let hit = self.s.m.bin(c, Bin::And, inside, ahead);
         let miss = bvh::MISS.map(|f| self.s.m.f32(f.to_bits()));
-        let out = [t, det, v, w];
+        let (out, hit) = if exact {
+            let scale = self.unary(6, dz);
+            let denom = self.s.m.bin(c, Bin::Mul, det, scale);
+            let weight = |l: &mut Self, selector| {
+                // RX 6800: selectors 0 and 3 both pick U.
+                let eq = l.s.m.cmp(c, pred::EQ, selector, k2);
+                let x = l.s.m.select(c, eq, w, u);
+                let eq = l.s.m.cmp(c, pred::EQ, selector, k1);
+                let x = l.s.m.select(c, eq, v, x);
+                l.s.m.bin(c, Bin::Mul, x, scale)
+            };
+            // RX 6800 ordinary misses retain the last three scaled words
+            // and put infinity with the denominator's sign in word zero.
+            let sign = self.s.m.i32(1 << 31);
+            let bits = self.as_int(denom);
+            let sign = self.s.m.bin(c, Bin::And, bits, sign);
+            let inf = self.s.m.i32(f32::INFINITY.to_bits());
+            let inf = self.s.m.bin(c, Bin::Or, inf, sign);
+            let inf = self.as_float(inf);
+            let t = self.s.m.select(c, hit, t, inf);
+            let mag = self.unary(6, denom);
+            let finite = self.s.m.cmp(c, pred::OLT, mag, miss[0]);
+            let nonzero = self.s.m.cmp(c, pred::OGT, mag, fzero);
+            let ordinary = self.s.m.bin(c, Bin::And, finite, nonzero);
+            // RX 6800 rejects NaN ray operands and infinite origins even
+            // when the affected operand would otherwise be unused.
+            let mut invalid = self.is_nan_f32(ray.extent);
+            for value in ray.direction.into_iter().chain(ray.inverse) {
+                let nan = self.is_nan_f32(value);
+                invalid = self.s.m.bin(c, Bin::Or, invalid, nan);
+            }
+            for value in ray.origin {
+                let mag = self.unary(6, value);
+                let finite = self.s.m.cmp(c, pred::OLT, mag, miss[0]);
+                let nonfinite = self.s.m.bin(c, Bin::Xor, finite, on);
+                invalid = self.s.m.bin(c, Bin::Or, invalid, nonfinite);
+            }
+            let valid = self.s.m.bin(c, Bin::Xor, invalid, on);
+            let ordinary = self.s.m.bin(c, Bin::And, ordinary, valid);
+            ([t, denom, weight(self, i), weight(self, j)], ordinary)
+        } else {
+            ([t, det, v, w], hit)
+        };
         std::array::from_fn(|n| {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
