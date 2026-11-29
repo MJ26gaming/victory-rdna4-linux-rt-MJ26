@@ -4060,6 +4060,10 @@ impl State {
             why("arguments outside title buffers");
             return false;
         };
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH {
+            walk_groups_noted(&p.name, arguments, args.written(), count);
+        }
         let counter = match count {
             Some(at) => match crate::shadow::find_any(at, 4) {
                 Some(s) => Some((s, at)),
@@ -4854,5 +4858,42 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// Diagnostics: the group counts of the four ray-tracing walk passes'
+/// indirect dispatches as title memory holds them when the dispatch is
+/// recorded (stale when shaders write the arguments: `written`). A line per
+/// pass at each power of two of its dispatches, and every 2000.
+#[cfg(feature = "diagnostics")]
+fn walk_groups_noted(name: &str, arguments: u64, written: bool, count: Option<u64>) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const WALKS: [(&str, &str); 4] =
+        [("A", "6d7fe7745ab9c6d8"), ("B", "f22a76fcb967ee59"), ("C", "b58eb3ca6ee46427"), ("D", "3592426e3e9142d8")];
+    // Per pass: dispatches, sum of groups, least, most.
+    static SEEN: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) }; 4] }; 4];
+    let Some(k) = WALKS.iter().position(|w| name.contains(w.1)) else {
+        return;
+    };
+    let mut g = [0u32; 3];
+    // SAFETY: `arguments` lies in a title buffer (`shadow::find_any` found it)
+    // with room for one 12-byte record.
+    unsafe { std::ptr::copy_nonoverlapping(arguments as *const u8, g.as_mut_ptr().cast::<u8>(), 12) };
+    let groups = u64::from(g[0]) * u64::from(g[1]) * u64::from(g[2]);
+    let s = &SEEN[k];
+    let n = s[0].fetch_add(1, Relaxed) + 1;
+    s[1].fetch_add(groups, Relaxed);
+    if n == 1 {
+        s[2].store(groups, Relaxed);
+    }
+    s[2].fetch_min(groups, Relaxed);
+    s[3].fetch_max(groups, Relaxed);
+    if n.is_power_of_two() || n.is_multiple_of(2000) {
+        tracing::info!(
+            "walk pass {} groups: now {}x{}x{} = {groups}, mean {} least {} most {} over {n} dispatches; arguments {arguments:#x} written by shaders {written}, count {:?}",
+            WALKS[k].0, g[0], g[1], g[2], s[1].load(Relaxed) / n, s[2].load(Relaxed), s[3].load(Relaxed),
+            // SAFETY: the count lies in a title buffer (`shadow::find_any`, 4 bytes).
+            count.map(|at| unsafe { (at as *const u32).read_unaligned() })
+        );
     }
 }

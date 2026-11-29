@@ -892,6 +892,41 @@ pub(crate) fn size_copy_counted(late: bool) {
     }
 }
 
+/// `VICTORY_SMALL_COPY_LATE=1` (diagnostic, with [`size_copies`]): every
+/// small copy that cannot be placed, into memory without a host copy, goes
+/// behind its list, not only those out of the builder's sizes. For an A/B
+/// against a second submission-time copy race.
+pub(crate) fn small_copies_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SMALL_COPY_LATE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The small copies not out of the builder's sizes, by their source:
+/// title memory without a host copy outside the size pages; title memory in
+/// place that a submission in the air may be writing, or not; a host copy
+/// (shaders never declared writes) that one may be writing, or not. A line
+/// at each power of two of all of them, with the last copy of the two classes
+/// that may read what the card has not written yet.
+pub(crate) fn small_copy_classed(class: usize, dst: usize, src: usize, len: usize) {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static LAST: [[AtomicUsize; 3]; 5] = [const { [const { AtomicUsize::new(0) }; 3] }; 5];
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    COUNTS[class].fetch_add(1, Relaxed);
+    for (slot, v) in LAST[class].iter().zip([dst, src, len]) {
+        slot.store(v, Relaxed);
+    }
+    let n = ALL.fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() || n.is_multiple_of(20000) {
+        let c: Vec<u64> = COUNTS.iter().map(|c| c.load(Relaxed)).collect();
+        let last = |k: usize| format!("{:#x}<-{:#x} {}", LAST[k][0].load(Relaxed), LAST[k][1].load(Relaxed), LAST[k][2].load(Relaxed));
+        tracing::info!(
+            "small copies left at submission, by source: {} title memory outside the size pages, {} in place with writes in the air (last {}), {} in place without, {} host copy with writes in the air (last {}), {} host copy without; late for all: {}",
+            c[0], c[1], last(1), c[2], c[3], last(3), c[4], small_copies_late()
+        );
+    }
+}
+
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;

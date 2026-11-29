@@ -225,10 +225,27 @@ impl HostList {
         {
             return false;
         }
-        let late = match crate::shadow::peek(src as u64, len as u64) {
+        let source = crate::shadow::peek(src as u64, len as u64);
+        let sized = match &source {
             None => crate::memory::in_size_pages(src as u64, len as u64),
             Some(s) => owned(s.written(), s.in_place(), s.stores_kept(), true),
         };
+        if !sized {
+            let class = match &source {
+                None => 0,
+                Some(s) => {
+                    let pending = s.writes_pending_in(src, src + len);
+                    match (s.in_place(), pending) {
+                        (true, true) => 1,
+                        (true, false) => 2,
+                        (false, true) => 3,
+                        (false, false) => 4,
+                    }
+                }
+            };
+            crate::memory::small_copy_classed(class, dst, src, len);
+        }
+        let late = sized || crate::memory::small_copies_late();
         crate::memory::size_copy_counted(late);
         late
     }
