@@ -3747,7 +3747,8 @@ impl<'a> Lower<'a> {
             let faults = self.s.root_uav_handle(SLOT_FAULTS);
             let at = self.begin_guarded(Some(leads));
             let (add, iu) = (self.s.m.i32(0), self.s.m.undef(i32t));
-            for (k, v) in [(MEMORY_FAULTS, one), (MEMORY_FAULTS + 1, turns_after)] {
+            let pair = MEMORY_FAULTS + 2 * super::PEEL_PASS.with(|p| p.get());
+            for (k, v) in [(pair, one), (pair + 1, turns_after)] {
                 let byte = self.s.m.i32(k * 4);
                 self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[faults, add, byte, iu, iu, v]);
             }

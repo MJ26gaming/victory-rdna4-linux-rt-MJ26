@@ -223,14 +223,33 @@ pub fn memory_peel() -> u8 {
     })
 }
 
-/// `VICTORY_PEEL_COUNT=1` (diagnostics, with [`memory_peel`]): each peeled
+/// `VICTORY_PEEL_COUNT=1` or `=2` (diagnostics, with [`memory_peel`]; use
+/// `2` since the counts went per pass: a translation cached under `1` wrote
+/// one pair only): each peeled
 /// load's first active lane adds 1 and the number of turns its wave took
 /// (the distinct copies it read) to two dwords past the faults' end
-/// (`SLOT_FAULTS` dwords [`MEMORY_FAULTS`] and one more), which the host
-/// reads each frame. Part of the translation: the shader cache keys on it.
+/// (`SLOT_FAULTS` dwords [`MEMORY_FAULTS`] + 2 × its pass, [`PEEL_PASSES`]),
+/// which the host reads each frame. Part of the translation: the shader cache keys on it.
 pub fn peel_count() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PEEL_COUNT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PEEL_COUNT").is_some_and(|v| v == "1" || v == "2"))
+}
+
+/// The four ray-tracing walk passes by their containers' hashes (the first
+/// 8 bytes of BLAKE3, as logged), for [`peel_count`]'s counts per pass.
+pub const PEEL_PASSES: [&str; 4] = ["6d7fe7745ab9c6d8", "f22a76fcb967ee59", "b58eb3ca6ee46427", "3592426e3e9142d8"];
+
+/// [`peel_count`]'s counter pair of a container: its walk pass, else the
+/// last pair (every other program).
+fn peel_pass_of(container: &[u8]) -> u32 {
+    let h = blake3::hash(container);
+    let hex: String = h.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    PEEL_PASSES.iter().position(|&p| p == hex).unwrap_or(PEEL_PASSES.len()) as u32
+}
+
+thread_local! {
+    /// The counter pair of the container being translated ([`peel_pass_of`]).
+    pub(crate) static PEEL_PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(4) };
 }
 
 /// Whether a load by address in a program that walks the title's structures
@@ -565,6 +584,9 @@ pub fn with_wide_first<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    if peel_count() {
+        PEEL_PASS.with(|p| p.set(peel_pass_of(container)));
+    }
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

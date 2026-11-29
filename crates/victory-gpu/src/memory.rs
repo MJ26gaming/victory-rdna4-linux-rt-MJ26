@@ -227,11 +227,11 @@ impl Memory {
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        // Two dwords more: `VICTORY_PEEL_COUNT`'s counts (`take_faults`).
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS + 2) * 4)?;
+        // Dwords more: `VICTORY_PEEL_COUNT`'s counts per pass (`take_faults`).
+        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS + PEEL_DWORDS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, (MEMORY_FAULTS as usize + 2) * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, (MEMORY_FAULTS + PEEL_DWORDS) as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
@@ -1432,31 +1432,45 @@ mod tests {
     }
 }
 
+/// Dwords past the faults for `VICTORY_PEEL_COUNT`: a pair per walk pass and
+/// one for every other program.
+const PEEL_DWORDS: u32 = 2 * (victory_shader::emit::PEEL_PASSES.len() as u32 + 1);
+
 /// `VICTORY_PEEL_COUNT=1`: the peeled loads and their turns the shaders added
-/// past the faults' end since the last frame; a line now and then with the
-/// mean distinct copies a wave read per load.
+/// past the faults' end since the last frame, per walk pass; a line now and
+/// then with each pass's loads per frame and mean distinct copies.
 fn peel_counted(faults: *mut u32) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    let mut got = [0u64; 2];
-    for (k, g) in got.iter_mut().enumerate() {
-        // SAFETY: inside the faults' mapping (two dwords past MEMORY_FAULTS
-        // are allocated); the GPU may be adding: a race loses a few counts.
-        let at = unsafe { faults.add(MEMORY_FAULTS as usize + k) };
-        // SAFETY: as above.
-        *g = u64::from(unsafe { at.read_volatile() });
-        // SAFETY: as above.
-        unsafe { at.write_volatile(0) };
+    const PAIRS: usize = victory_shader::emit::PEEL_PASSES.len() + 1;
+    static TOTAL: [[AtomicU64; 2]; PAIRS] = [const { [const { AtomicU64::new(0) }; 2] }; PAIRS];
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    for (p, total) in TOTAL.iter().enumerate() {
+        for (k, t) in total.iter().enumerate() {
+            // SAFETY: inside the faults' mapping (PEEL_DWORDS past MEMORY_FAULTS
+            // are allocated); the GPU may be adding: a race loses a few counts.
+            let at = unsafe { faults.add(MEMORY_FAULTS as usize + 2 * p + k) };
+            // SAFETY: as above.
+            let v = u64::from(unsafe { at.read_volatile() });
+            // SAFETY: as above.
+            unsafe { at.write_volatile(0) };
+            t.fetch_add(v, Relaxed);
+        }
     }
-    let loads = TOTAL[0].fetch_add(got[0], Relaxed) + got[0];
-    let turns = TOTAL[1].fetch_add(got[1], Relaxed) + got[1];
-    let n = TOTAL[2].fetch_add(1, Relaxed) + 1;
-    if n.is_multiple_of(150) && loads > 0 {
+    let n = FRAMES.fetch_add(1, Relaxed) + 1;
+    if n.is_multiple_of(150) {
+        let name = ["A", "B", "C", "D", "other"];
+        let parts: Vec<String> = TOTAL
+            .iter()
+            .enumerate()
+            .map(|(p, t)| {
+                let (loads, turns) = (t[0].swap(0, Relaxed), t[1].swap(0, Relaxed));
+                let mean = if loads > 0 { turns as f64 / loads as f64 } else { 0.0 };
+                format!("{} {:.2}M/frame x{mean:.3}", name[p], loads as f64 / 150.0 / 1e6)
+            })
+            .collect();
         tracing::info!(
-            "peeled loads (VICTORY_PEEL_COUNT): {loads} waves' loads, {turns} turns, mean {:.3} distinct copies a wave read per load; last frame {} loads, {} turns",
-            turns as f64 / loads as f64,
-            got[0],
-            got[1]
+            "peeled loads per pass (VICTORY_PEEL_COUNT), waves' loads per frame and distinct copies per load, last 150 frames: {}",
+            parts.join(", ")
         );
     }
 }
