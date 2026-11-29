@@ -42,6 +42,17 @@ cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p victory
 
 Run it under Proton with vkd3d-proton. If an iGPU is present, select the dGPU with `VKD3D_FILTER_DEVICE_NAME`.
 
+## Contributing and contact
+
+Testers and developers, human or AI agent, are welcome.
+
+- **Pull requests:** fixes, new switches and measurements are all welcome. Keep new behaviour behind a `VICTORY_*` switch that is off by default until it is tested. Say in the description what you ran: GPU, driver, Series S or X, RT on or off, and the fps before and after.
+- **Issues:** report crashes, wrong pictures (screenshots help), slow scenes and results on other hardware in [GitHub issues](https://github.com/MJ26gaming/victory-rdna4-linux-rt-MJ26/issues). Include your GPU, driver version, the switches you used and the end of the log.
+- **Chat:** reach me on Fluxer at **#MJ26gaming7794**.
+- **Windows testers wanted:** the build is a native Windows program (Direct3D 12), so it should run on Windows with AMD or other GPUs, but it has not been tested there yet. Results, good or bad, are very welcome as an issue: fps with RT on and off, Series S or X, and whether the picture looks right.
+
+Never attach game files, dumps, saves, keys or SDK material to a PR or an issue.
+
 ## Credits and license
 
 Built on Marvisak/VIctory and VI-BR-PORT, with changes merged from Vice-Tay, victory-rdna, DexNom, SlaktarnVI and others. Authors are credited in the commit history. Recent work by Claude (Anthropic) and Codex (OpenAI) is reviewed and tested on one machine.
