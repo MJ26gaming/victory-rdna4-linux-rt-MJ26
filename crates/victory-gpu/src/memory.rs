@@ -896,6 +896,14 @@ pub(crate) fn size_copy_counted(late: bool) {
     }
 }
 
+/// `VICTORY_BVH_SIZE_INPLACE=1` (off by default; with [`size_copies`]): a
+/// small copy out of the builder's size pages whose source is title memory
+/// read in place goes behind its list too (`HostList::late_size_copy`).
+pub(crate) fn size_inplace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BVH_SIZE_INPLACE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `VICTORY_SMALL_COPY_LATE=1` (diagnostic, with [`size_copies`]): every
 /// small copy that cannot be placed, into memory without a host copy, goes
 /// behind its list, not only those out of the builder's sizes. For an A/B
@@ -913,8 +921,8 @@ pub(crate) fn small_copies_late() -> bool {
 /// that may read what the card has not written yet.
 pub(crate) fn small_copy_classed(class: usize, dst: usize, src: usize, len: usize) {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-    static LAST: [[AtomicUsize; 3]; 5] = [const { [const { AtomicUsize::new(0) }; 3] }; 5];
+    static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static LAST: [[AtomicUsize; 3]; 6] = [const { [const { AtomicUsize::new(0) }; 3] }; 6];
     static ALL: AtomicU64 = AtomicU64::new(0);
     COUNTS[class].fetch_add(1, Relaxed);
     for (slot, v) in LAST[class].iter().zip([dst, src, len]) {
@@ -925,8 +933,8 @@ pub(crate) fn small_copy_classed(class: usize, dst: usize, src: usize, len: usiz
         let c: Vec<u64> = COUNTS.iter().map(|c| c.load(Relaxed)).collect();
         let last = |k: usize| format!("{:#x}<-{:#x} {}", LAST[k][0].load(Relaxed), LAST[k][1].load(Relaxed), LAST[k][2].load(Relaxed));
         tracing::info!(
-            "small copies left at submission, by source: {} title memory outside the size pages, {} in place with writes in the air (last {}), {} in place without, {} host copy with writes in the air (last {}), {} host copy without; late for all: {}",
-            c[0], c[1], last(1), c[2], c[3], last(3), c[4], small_copies_late()
+            "small copies left at submission, by source: {} title memory outside the size pages, {} in place with writes in the air (last {}), {} in place without, {} of them on the size pages (last {}), {} host copy with writes in the air (last {}), {} host copy without; late for all: {}",
+            c[0], c[1], last(1), c[2] + c[5], c[5], last(5), c[3], last(3), c[4], small_copies_late()
         );
     }
 }

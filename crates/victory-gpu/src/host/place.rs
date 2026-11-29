@@ -228,6 +228,11 @@ impl HostList {
         let source = crate::shadow::peek(src as u64, len as u64);
         let sized = match &source {
             None => crate::memory::in_size_pages(src as u64, len as u64),
+            // `VICTORY_BVH_SIZE_INPLACE=1`: title memory read in place has no
+            // host copy for shaders to own, but the builder's size stores
+            // land in it all the same; its size pages count as for memory
+            // without a copy.
+            Some(s) if s.in_place() && crate::memory::size_inplace() => crate::memory::in_size_pages(src as u64, len as u64),
             Some(s) => owned(s.written(), s.in_place(), s.stores_kept(), true),
         };
         if !sized {
@@ -237,6 +242,7 @@ impl HostList {
                     let pending = s.writes_pending_in(src, src + len);
                     match (s.in_place(), pending) {
                         (true, true) => 1,
+                        (true, false) if crate::memory::in_size_pages(src as u64, len as u64) => 5,
                         (true, false) => 2,
                         (false, true) => 3,
                         (false, false) => 4,
