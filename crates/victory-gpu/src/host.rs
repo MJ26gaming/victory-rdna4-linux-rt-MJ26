@@ -2457,6 +2457,28 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
+
+    /// Where a fill of `[src, src + len)` recorded now reads its bytes at
+    /// submission (`VICTORY_FILL_PLACED_SOURCE`, [`place::source_for_fill`]).
+    fn fill_source(&self, src: usize, len: usize) -> usize {
+        if !place::fill_placed_source() || !place::on() {
+            return src;
+        }
+        let seen = self.copies.iter().map(|step| match step {
+            &Step::Copy(dst, _, len) => place::Seen::Writes(dst, dst + len),
+            &Step::GpuWrite(_, at, len) => place::Seen::Writes(at, at + len),
+            Step::Placed(p) => place::Seen::Placed { dst: p.dst, src: p.src, len: p.len, cpu: p.reads_upload() },
+            Step::Run(_) => place::Seen::Anything,
+            Step::Fill(..) | Step::Refresh(..) | Step::Host(..) | Step::Texture(_) | Step::Plane(..) => place::Seen::Nothing,
+        });
+        match place::source_for_fill(seen, src, len) {
+            Some(from) => {
+                place::STATS[4].fetch_add(1, Ordering::Relaxed);
+                from
+            }
+            None => src,
+        }
+    }
 }
 
 impl Drop for Deferred {
@@ -4030,6 +4052,9 @@ fn late_line(frames: f64) {
             t[2],
             t[3],
         );
+        if place::fill_placed_source() {
+            tracing::info!("fills of upload memory read at a copy's source (VICTORY_FILL_PLACED_SOURCE), per frame: {:.2}", t[4]);
+        }
     }
     card_steps::log(frames);
     crate::port::log(frames);
@@ -7700,9 +7725,9 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, None));
+        let mut deferred = self.deferred();
+        let src = deferred.fill_source(src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src, len, None));
     }
 
     /// The host address of `len` bytes of scratch memory that hold the title
@@ -7723,16 +7748,18 @@ impl HostList {
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+        let mut deferred = self.deferred();
+        let src = deferred.fill_source(src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
-        self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
+        let mut deferred = self.deferred();
+        let src = deferred.fill_source(src as usize, len);
+        deferred.copies.push(Step::Fill(dst as usize, src, len, to));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date

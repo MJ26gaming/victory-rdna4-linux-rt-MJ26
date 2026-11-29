@@ -47,8 +47,9 @@ pub(super) fn on() -> bool {
 const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
-/// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// out of a host copy, texture copies out of one, and fills that read a copy's
+/// source ([`fill_placed_source`]).
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
@@ -198,6 +199,70 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
     crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
 }
 
+/// `VICTORY_FILL_PLACED_SOURCE=1`: a fill of upload memory behind a copy at
+/// its place out of upload memory (the title CPU's bytes), in the same list,
+/// that wholly holds the fill's bytes reads them at the copy's source.
+///
+/// With flights in the air that declare the destination written (the same
+/// copy of earlier frames), [`Placed::prepare`] leaves title memory there
+/// alone, and the fill waited for the flights (20 to 50 ms a frame with ray
+/// tracing on, Series X). The copy's list takes its source's bytes at
+/// submission; the fill takes the same bytes there, as long as nothing in
+/// between writes either.
+pub(super) fn fill_placed_source() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FILL_PLACED_SOURCE"))
+}
+
+/// The steps looked back at for [`source_for_fill`].
+const LOOK_BACK: usize = 512;
+
+/// What a step of a list does, for [`source_for_fill`].
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Seen {
+    /// Writes title memory (or its host copies) over `[from, to)`.
+    Writes(usize, usize),
+    /// A copy at its place: `cpu` if out of upload memory.
+    Placed { dst: usize, src: usize, len: usize, cpu: bool },
+    /// May write anything.
+    Anything,
+    /// Writes no title memory.
+    Nothing,
+}
+
+/// For a fill of `[src, src + len)` recorded after `steps` (oldest first):
+/// where to read its bytes instead, if the latest step that writes them is
+/// a copy at its place out of upload memory that holds them all, and nothing
+/// after it writes them or its source.
+pub(super) fn source_for_fill(steps: impl DoubleEndedIterator<Item = Seen>, src: usize, len: usize) -> Option<usize> {
+    let fill = (src, src + len);
+    let meet = |a: (usize, usize), b: (usize, usize)| a.0 < b.1 && b.0 < a.1;
+    let mut after: Vec<(usize, usize)> = Vec::new();
+    for seen in steps.rev().take(LOOK_BACK) {
+        match seen {
+            Seen::Anything => return None,
+            Seen::Nothing => {}
+            Seen::Writes(from, to) => {
+                if meet((from, to), fill) {
+                    return None;
+                }
+                after.push((from, to));
+            }
+            Seen::Placed { dst, src: from, len: n, cpu } => {
+                let (to, source) = ((dst, dst + n), (from, from + n));
+                if !meet(to, fill) {
+                    after.push(to);
+                    continue;
+                }
+                let inside = src >= dst && src + len <= dst + n;
+                let clean = !meet(to, source) && !after.iter().any(|&w| meet(w, source));
+                return (cpu && inside && clean).then(|| from + (src - dst));
+            }
+        }
+    }
+    None
+}
+
 impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
@@ -300,6 +365,44 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::{Seen, source_for_fill};
+
+    fn cpu(dst: usize, src: usize, len: usize) -> Seen {
+        Seen::Placed { dst, src, len, cpu: true }
+    }
+
+    #[test]
+    fn a_fill_behind_a_copy_out_of_upload_memory_reads_its_source() {
+        let at = |steps: &[Seen], src, len| source_for_fill(steps.iter().copied(), src, len);
+        // Wholly inside: the matching place in the source.
+        assert_eq!(at(&[cpu(2000, 9000, 0x20)], 2000, 0x20), Some(9000));
+        assert_eq!(at(&[cpu(2000, 9000, 0x40), Seen::Nothing], 2010, 0x10), Some(9010));
+        // Not behind any copy, or a copy elsewhere.
+        assert_eq!(at(&[], 2000, 8), None);
+        assert_eq!(at(&[cpu(5000, 9000, 0x20)], 2000, 8), None);
+        // Partly inside.
+        assert_eq!(at(&[cpu(2000, 9000, 0x20)], 1990, 0x20), None);
+        assert_eq!(at(&[cpu(2000, 9000, 0x20)], 2010, 0x20), None);
+        // A copy out of a host copy on the card: the CPU has no such bytes.
+        assert_eq!(at(&[Seen::Placed { dst: 2000, src: 9000, len: 0x20, cpu: false }], 2000, 0x20), None);
+        // Written after the copy: the fill's bytes, or the copy's source.
+        assert_eq!(at(&[cpu(2000, 9000, 0x20), Seen::Writes(2008, 2010)], 2000, 0x20), None);
+        assert_eq!(at(&[cpu(2000, 9000, 0x20), Seen::Writes(9010, 9018)], 2000, 0x20), None);
+        assert_eq!(at(&[cpu(2000, 9000, 0x20), cpu(9000, 7000, 8)], 2000, 0x20), None);
+        // Written elsewhere after it: still read there.
+        assert_eq!(at(&[cpu(2000, 9000, 0x20), Seen::Writes(4000, 4100), cpu(6000, 7000, 8)], 2000, 0x20), Some(9000));
+        // A newer copy over the fill decides.
+        assert_eq!(at(&[cpu(2000, 9000, 0x20), cpu(2000, 8000, 0x20)], 2000, 0x20), Some(8000));
+        assert_eq!(at(&[cpu(2000, 9000, 0x20), cpu(2000, 8000, 0x10)], 2000, 0x20), None);
+        // Anything in between, or a copy onto its own source.
+        assert_eq!(at(&[cpu(2000, 9000, 0x20), Seen::Anything], 2000, 0x20), None);
+        assert_eq!(at(&[cpu(2000, 2010, 0x20)], 2000, 0x10), None);
+        // Too far back.
+        let mut far = vec![cpu(2000, 9000, 0x20)];
+        far.extend(std::iter::repeat_n(Seen::Nothing, super::LOOK_BACK));
+        assert_eq!(at(&far, 2000, 0x20), None);
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.
