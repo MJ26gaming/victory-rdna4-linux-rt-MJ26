@@ -843,17 +843,28 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
-/// `VICTORY_BVH_SIZE_COPY=1` (off by default; after VIctory-NVIDIA
-/// `1788f11`): the title's small buffer copies out of the builder's compacted
-/// sizes take what the builder stored, not what title memory held at
-/// submission (`HostList::late_size_copy`, `host/place.rs`). Only with the
-/// builder on (`VICTORY_BVH_BUILDER=1`): nothing stores sizes otherwise.
+/// `VICTORY_BVH_SIZE_COPY` (after VIctory-NVIDIA `1788f11`): the title's
+/// small buffer copies out of the builder's compacted sizes take what the
+/// builder stored, not what title memory held at submission
+/// (`HostList::late_size_copy`, `host/place.rs`).
+///
+/// On whenever the builder is (`VICTORY_BVH_BUILDER=1`) since 2026-11-29;
+/// `VICTORY_BVH_SIZE_COPY=0` turns it off. Series X RT, diag build, 5-minute
+/// runs alternating: off 8.92 / 9.16 fps, on 14.55 / 19.66, and no climb
+/// over the run. Without the builder nothing stores sizes: off.
 pub(crate) fn size_copies() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_BVH_SIZE_COPY").is_some_and(|v| v == "1")
-            && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+        size_copies_asked(
+            std::env::var("VICTORY_BVH_SIZE_COPY").ok().as_deref(),
+            std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
+        )
     })
+}
+
+/// [`size_copies`] of the switch's value and whether the builder is on.
+fn size_copies_asked(value: Option<&str>, builder: bool) -> bool {
+    builder && value.is_none_or(|v| v.trim() != "0")
 }
 
 /// The 4 KiB pages the builder's size programs store in ([`size_copies`]).
@@ -1338,6 +1349,15 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_copies_go_with_the_builder_unless_switched_off() {
+        assert!(size_copies_asked(None, true));
+        assert!(size_copies_asked(Some("1"), true));
+        assert!(!size_copies_asked(Some(" 0 "), true));
+        assert!(!size_copies_asked(None, false));
+        assert!(!size_copies_asked(Some("1"), false));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {
