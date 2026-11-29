@@ -223,6 +223,16 @@ pub fn memory_peel() -> u8 {
     })
 }
 
+/// `VICTORY_PEEL_COUNT=1` (diagnostics, with [`memory_peel`]): each peeled
+/// load's first active lane adds 1 and the number of turns its wave took
+/// (the distinct copies it read) to two dwords past the faults' end
+/// (`SLOT_FAULTS` dwords [`MEMORY_FAULTS`] and one more), which the host
+/// reads each frame. Part of the translation: the shader cache keys on it.
+pub fn peel_count() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PEEL_COUNT").is_some_and(|v| v == "1"))
+}
+
 /// Whether a load by address in a program that walks the title's structures
 /// takes the copy an earlier load of the same 64 KiB page found, without a
 /// look in the directory of its own (`lower.rs` `memory_near`;

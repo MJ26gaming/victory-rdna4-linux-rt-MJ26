@@ -3689,6 +3689,12 @@ impl<'a> Lower<'a> {
         // Head: the smallest slot of the lanes not done.
         let done = self.s.m.phi(head, i1t);
         let olds: Vec<V> = (0..n).map(|_| self.s.m.phi(head, i32t)).collect();
+        // `VICTORY_PEEL_COUNT=1`: the turns taken.
+        let counting = super::peel_count().then(|| {
+            let turns = self.s.m.phi(head, i32t);
+            let one = self.s.m.i32(1);
+            (turns, self.s.m.bin(head, Bin::Add, turns, one))
+        });
         let none = self.s.m.i32(u32::MAX);
         let candidate = self.s.m.select(head, done, none, slot);
         let (min, unsigned) = (self.s.m.i8(2), self.s.m.i8(1));
@@ -3731,6 +3737,22 @@ impl<'a> Lower<'a> {
         }
         self.s.flags |= flags::WAVE_OPS;
         self.cur = exit;
+        if let Some((turns, turns_after)) = counting {
+            let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+            self.s.m.set_phi(turns, vec![(zero, pre), (turns_after, latch)]);
+            use super::shader::{MEMORY_FAULTS, SLOT_FAULTS};
+            let lane = self.s.op(exit, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let first = self.s.op(exit, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+            let leads = self.s.m.cmp(exit, pred::EQ, lane, first);
+            let faults = self.s.root_uav_handle(SLOT_FAULTS);
+            let at = self.begin_guarded(Some(leads));
+            let (add, iu) = (self.s.m.i32(0), self.s.m.undef(i32t));
+            for (k, v) in [(MEMORY_FAULTS, one), (MEMORY_FAULTS + 1, turns_after)] {
+                let byte = self.s.m.i32(k * 4);
+                self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[faults, add, byte, iu, iu, v]);
+            }
+            self.end_guarded(at, &[]);
+        }
         news
     }
 

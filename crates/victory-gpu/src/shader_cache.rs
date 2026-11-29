@@ -109,6 +109,8 @@ fn build() -> [u8; 32] {
             "VICTORY_MEMORY_NEAR",
             // Whether walkers take one uniform view per distinct copy in the wave.
             "VICTORY_MEMORY_PEEL",
+            // Whether peeled loads count their turns (diagnostics).
+            "VICTORY_PEEL_COUNT",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }

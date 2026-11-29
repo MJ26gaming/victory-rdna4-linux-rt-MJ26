@@ -227,10 +227,11 @@ impl Memory {
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        // Two dwords more: `VICTORY_PEEL_COUNT`'s counts (`take_faults`).
+        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS + 2) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, (MEMORY_FAULTS as usize + 2) * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
@@ -672,6 +673,9 @@ impl Memory {
 
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
+        if victory_shader::emit::peel_count() {
+            peel_counted(self.faults.1);
+        }
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
@@ -1417,5 +1421,34 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+}
+
+/// `VICTORY_PEEL_COUNT=1`: the peeled loads and their turns the shaders added
+/// past the faults' end since the last frame; a line now and then with the
+/// mean distinct copies a wave read per load.
+fn peel_counted(faults: *mut u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let mut got = [0u64; 2];
+    for (k, g) in got.iter_mut().enumerate() {
+        // SAFETY: inside the faults' mapping (two dwords past MEMORY_FAULTS
+        // are allocated); the GPU may be adding: a race loses a few counts.
+        let at = unsafe { faults.add(MEMORY_FAULTS as usize + k) };
+        // SAFETY: as above.
+        *g = u64::from(unsafe { at.read_volatile() });
+        // SAFETY: as above.
+        unsafe { at.write_volatile(0) };
+    }
+    let loads = TOTAL[0].fetch_add(got[0], Relaxed) + got[0];
+    let turns = TOTAL[1].fetch_add(got[1], Relaxed) + got[1];
+    let n = TOTAL[2].fetch_add(1, Relaxed) + 1;
+    if n.is_multiple_of(150) && loads > 0 {
+        tracing::info!(
+            "peeled loads (VICTORY_PEEL_COUNT): {loads} waves' loads, {turns} turns, mean {:.3} distinct copies a wave read per load; last frame {} loads, {} turns",
+            turns as f64 / loads as f64,
+            got[0],
+            got[1]
+        );
     }
 }
