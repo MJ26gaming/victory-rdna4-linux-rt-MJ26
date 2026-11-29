@@ -2,7 +2,7 @@
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), by way of VI-BR-PORT. VIctory is a compatibility layer that runs a title's **Xbox Series X|S** build from your own files. It rewrites the console's system libraries (HLE) and recompiles the console GPU's shaders (RDNA2) to DXIL for a Direct3D 12 back end.
 
-This fork targets **Linux on AMD RDNA4**: Proton GE, vkd3d-proton (D3D12 → Vulkan) and RADV, tested on an RX 9070 XT. It focuses on **ray tracing** and on CPU-side submit and copy work.
+This fork targets **Linux on AMD RDNA4**: Proton GE, vkd3d-proton (D3D12 → Vulkan) and RADV, tested on an RX 9070 XT. It focuses on **ray tracing** and on CPU-side submit and copy work. tests using Windows and other hardware would be greatly appreciated.
 
 **This repository holds no files, code or assets of the game.** You need your own copy. Nothing here is connected with, or endorsed by, the game's developer or publisher.
 
