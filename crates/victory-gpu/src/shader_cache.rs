@@ -105,6 +105,8 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_HW_EXACT",
             // Whether the node test's whole groups load as aligned on 16.
             "VICTORY_BVH_NODE_ALIGN",
+            // Whether walkers reuse a 64 KiB page directory look (VIctory-NVIDIA f7de45e).
+            "VICTORY_MEMORY_NEAR",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }
