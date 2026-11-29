@@ -619,9 +619,24 @@ impl Memory {
         if !self.packed.contains_key(&address) {
             self.packed.insert(address, Packed { frame: self.frame, len, header });
             self.packed_order.push(address);
+            #[cfg(feature = "diagnostics")]
+            let (mut failed, free_before) = (Vec::<(u64, &str)>::new(), self.free.len());
             for page in page..=last {
                 let new = self.copy_of(page).is_none();
                 if new && !self.place(page) {
+                    #[cfg(feature = "diagnostics")]
+                    if unpack_trace() {
+                        let why = if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
+                            "uncommitted"
+                        } else if crate::shadow::in_buffer(page * PAGE, PAGE).is_some() {
+                            "in a buffer"
+                        } else if self.free.is_empty() {
+                            "no free page"
+                        } else {
+                            "bounds"
+                        };
+                        failed.push((page * PAGE, why));
+                    }
                     continue;
                 }
                 if let Some(held) = self.pages.get_mut(&page) {
@@ -630,6 +645,18 @@ impl Memory {
                 }
             }
             self.stats.packed_bytes += len;
+            #[cfg(feature = "diagnostics")]
+            if unpack_trace() {
+                let failed: Vec<String> = failed.iter().map(|(a, why)| format!("{a:#x} {why}")).collect();
+                tracing::info!(
+                    "unpack trace: frame {} packed {address:#x} len {len:#x} header {header:#018x}; pages {} unplaced {} free pages {free_before} -> {}: {}",
+                    self.frame,
+                    last - page + 1,
+                    failed.len(),
+                    self.free.len(),
+                    failed.join(", ")
+                );
+            }
         }
         for page in page..=last {
             let from = address.max(page * PAGE) - page * PAGE;
@@ -730,6 +757,11 @@ impl Memory {
             }
         }
         self.stats.faults += pages.len() as u64;
+        #[cfg(feature = "diagnostics")]
+        if unpack_trace() {
+            let all: Vec<String> = pages.iter().map(|&p| format!("{:#x}", p * PAGE)).collect();
+            tracing::info!("unpack trace: frame {} faults {} made {made}: {}", self.frame, pages.len(), all.join(" "));
+        }
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -933,15 +965,86 @@ pub(crate) fn size_inplace() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_BVH_SIZE_INPLACE").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// `VICTORY_SMALL_COPY_LATE=1` (diagnostic, with [`size_copies`]): every
-/// small copy that cannot be placed, into memory without a host copy, goes
-/// behind its list, not only those out of the builder's sizes. For an A/B
-/// against a second submission-time copy race.
+/// `VICTORY_UNPACK_TRACE=1` (diagnostics): a line per packed structure the
+/// builder first comes to (its pages, how many found no place), and every
+/// frame's faulted pages in full.
+#[cfg(feature = "diagnostics")]
+fn unpack_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_UNPACK_TRACE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Free pages there are, at least, when a list that builds is recorded:
+/// [`SPARE`], or `VICTORY_ARENA_SPARE=<pages>`. A packed structure that
+/// comes at a submission takes its pages from these alone (arenas are added
+/// only while recording), and a page it finds no place for reads 0 while the
+/// builder unpacks it there: a static structure unpacked with zero scales,
+/// for the rest of the run.
+fn spare() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_ARENA_SPARE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(SPARE)
+    })
+}
+
+/// The title asked the structure builder to unpack packed structures whose
+/// unpacking reads these title ranges (their geometry: vertices, indices,
+/// transforms; `victory_hle::rehydrate_prep`). With `apply` they are made
+/// ready now, before the builder records its stages: those read them by
+/// address through pointers in their inputs, which nothing else here sees,
+/// and a page without a copy reads 0 at a stage that runs once (static
+/// structures unpacked with zero or stale floats for the rest of the run).
+/// Returns the pages without a copy before, and after, and the frame.
+pub fn prepare_inputs(ranges: &[(u64, u64)], apply: bool) -> (u32, u32, u64) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else { return (0, 0, 0) };
+    let missing = |m: &Memory, at: u64, len: u64| {
+        (at / PAGE..=(at + len - 1) / PAGE).filter(|&p| m.copy_of(p).is_none()).count() as u32
+    };
+    let (mut before, mut after) = (0, 0);
+    for &(at, len) in ranges {
+        if len == 0 || at < 1 << 32 {
+            continue;
+        }
+        let len = len.min(PACKED);
+        before += missing(m, at, len);
+        if apply {
+            m.ready(at, len);
+        }
+        after += missing(m, at, len);
+    }
+    (before, after, m.frame)
+}
+
+/// Bytes made ready from each title address in root constants: 1 (its page
+/// alone), or `VICTORY_CONST_SPAN=<bytes>`. What the builder reads there
+/// past the page's end (a table or descriptor that crosses into the next
+/// 64 KiB page) reads 0 at a one-shot stage otherwise: a fault note only helps
+/// the next frame.
+fn const_span() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_CONST_SPAN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&n: &u64| n >= 1)
+            .unwrap_or(1)
+    })
+}
+
+/// `VICTORY_BVH_KEEP_REPLACED=1`: see [`Memory::replaced`].
 fn keep_replaced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_BVH_KEEP_REPLACED").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_SMALL_COPY_LATE=1` (diagnostic, with [`size_copies`]): every
+/// small copy that cannot be placed, into memory without a host copy, goes
+/// behind its list, not only those out of the builder's sizes. For an A/B
+/// against a second submission-time copy race.
 pub(crate) fn small_copies_late() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_SMALL_COPY_LATE").is_ok_and(|v| v.trim() == "1"))
@@ -1080,7 +1183,7 @@ pub(crate) fn ready(
     if builds && size_copies() && asks_size(written, constants, threads) {
         SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(written[0] / 4096);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    while builds && m.free.len() < spare() && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -1099,13 +1202,13 @@ pub(crate) fn ready(
         {
             let at = u64::from(c) | u64::from(high) << 32;
             if named(1, at) {
-                m.ready(at, 1);
+                m.ready(at, const_span());
             }
         }
         if builds && (0x0100_0000..0x2000_0000).contains(&c) {
             let at = u64::from(c) << 8;
             if named(1, at) {
-                m.ready(at, 1);
+                m.ready(at, const_span());
             }
         }
     }

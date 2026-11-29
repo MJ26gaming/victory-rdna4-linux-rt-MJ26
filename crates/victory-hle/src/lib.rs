@@ -17,6 +17,8 @@ mod image_watch;
 pub use victory_gpu::frame_phase;
 
 pub mod modules;
+#[cfg(windows)]
+pub mod rehydrate_prep;
 mod registry;
 pub mod runtime;
 

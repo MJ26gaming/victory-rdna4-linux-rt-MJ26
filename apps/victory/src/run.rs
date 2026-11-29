@@ -166,6 +166,11 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // `VICTORY_REHYDRATE_PREP`: the builder's unpack calls make their geometry ready first.
+    let wrapped = image.wrap_imports(victory_hle::rehydrate_prep::DLL, &victory_hle::rehydrate_prep::wrap)?;
+    if wrapped > 0 {
+        println!("wrapped        {wrapped} imports of {}", victory_hle::rehydrate_prep::DLL);
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
