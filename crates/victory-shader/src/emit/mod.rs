@@ -247,6 +247,20 @@ pub fn bvh_inverted_miss() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_INVERTED_MISS").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_BVH_NODE_ALIGN=1` (off by default; an experiment): the node
+/// test's four-dword loads at fixed 16-byte offsets of a node (64 bytes on
+/// 64) say alignment 16, not 4, so the back end may take each as one
+/// 16-byte load (one descriptor waterfall, `buffer_load_b128`) instead of
+/// four dword loads each with its own. Assumes the copy holding the node
+/// starts on 16 bytes (arena pages do; title buffers' copies normally).
+///
+/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
+/// does).
+pub fn bvh_node_align() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_NODE_ALIGN").is_some_and(|v| v == "1"))
+}
+
 /// Use the measured RDNA2 node-test rules when translating a shader.
 pub fn bvh_hw_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

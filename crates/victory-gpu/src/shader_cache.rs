@@ -103,6 +103,8 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_INVERTED_MISS",
             // Whether the node test uses the measured RDNA2 rules.
             "VICTORY_BVH_HW_EXACT",
+            // Whether the node test's whole groups load as aligned on 16.
+            "VICTORY_BVH_NODE_ALIGN",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }

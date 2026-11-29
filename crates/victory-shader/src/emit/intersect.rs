@@ -322,6 +322,13 @@ impl<'a> Lower<'a> {
             let k = self.s.m.i32(node_byte);
             let byte = self.s.m.bin(c, Bin::Add, byte, k);
             let mask = self.s.m.i8((1u8 << n) - 1);
+            // `VICTORY_BVH_NODE_ALIGN=1`: a whole group at a fixed 16-byte
+            // offset of the node is said to lie on 16.
+            let align = if n == 4 && base.is_none() && node_byte.is_multiple_of(16) && crate::emit::bvh_node_align() {
+                self.s.m.i32(16)
+            } else {
+                align
+            };
             let r = self.s.op(
                 c,
                 "rawBufferLoad.f32",
