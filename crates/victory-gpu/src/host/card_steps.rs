@@ -343,6 +343,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             if !by_order {
                 let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
                 *behind = found.map(|i| (p, i));
+                behind_rule("not in order (VICTORY_PLACED_ORDER off)");
                 return Err(BEHIND_PLACED);
             }
             let src_clean = || {
@@ -366,6 +367,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
                 if taken[r] && in_the_way(r) {
                     let Does::Fill { src: f_src, len: f_len, .. } = does[r] else {
                         *behind = Some((p, r));
+                        behind_rule("what is in its way is not a fill");
                         return Err(BEHIND_PLACED);
                     };
                     let f_range = (f_src, f_src + f_len);
@@ -377,6 +379,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
                             continue;
                         }
                         *behind = Some((p, r));
+                        behind_rule("a later copy at its place covers part of the fill");
                         return Err(BEHIND_PLACED);
                     }
                     let inside = f_src >= dst && f_src + f_len <= dst + len;
@@ -384,6 +387,15 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
                     let ok = !from_cpu && inside && dst_clean_between && *src_checked.get_or_insert_with(src_clean);
                     if !ok {
                         *behind = Some((p, r));
+                        behind_rule(if from_cpu {
+                            "the copy is from CPU upload memory"
+                        } else if !inside {
+                            "the fill is not wholly inside the copy's destination"
+                        } else if !dst_clean_between {
+                            "something between them writes the fill's bytes"
+                        } else {
+                            "something else writes the copy's source"
+                        });
                         return Err(BEHIND_PLACED);
                     }
                     redirects[r] = Some(src + (f_src - dst));
@@ -572,6 +584,50 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
     let cut = place(placed)? + 1;
     (place(reader)? >= cut).then_some(cut)
+}
+
+thread_local! {
+    /// Diagnostics: which check of [`plan`] last refused with [`BEHIND_PLACED`].
+    static RULE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// Notes which check refused with [`BEHIND_PLACED`] (diagnostics only).
+fn behind_rule(rule: &'static str) {
+    #[cfg(feature = "diagnostics")]
+    RULE.with(|r| r.set(rule));
+    let _ = rule;
+}
+
+/// Diagnostics: refusals behind a placed copy, by rule, copy and reader.
+#[cfg(feature = "diagnostics")]
+static BEHIND: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+
+/// Diagnostics: notes a [`BEHIND_PLACED`] refusal of [`Host::card_steps`]:
+/// the rule, the copy at its place, what is in its way, and whether they are
+/// in one list.
+#[cfg(feature = "diagnostics")]
+fn note_behind(does: &[Does], steps: &[(usize, usize)], behind: Option<(usize, usize)>) {
+    let rule = RULE.with(std::cell::Cell::take);
+    let what = |d: &Does| match *d {
+        Does::Copy { dst, src, len, .. } => format!("a buffer copy {src:#x}->{dst:#x}+{len:#x}"),
+        Does::Fill { src, len, to, .. } => format!("a fill of {src:#x}+{len:#x}{}", if to { "" } else { " (no slot)" }),
+        Does::Read { from, to, .. } => format!("a read of {from:#x}..{to:#x}"),
+        Does::Refresh { from, to, .. } => format!("a refresh of {from:#x}..{to:#x}"),
+        Does::Placed { dst, src, len, from_cpu } => {
+            format!("a copy at its place {src:#x}->{dst:#x}+{len:#x}{}", if from_cpu { " from the CPU" } else { "" })
+        }
+        Does::GpuWrite { from, to } => format!("a shader write {from:#x}..{to:#x}"),
+        Does::Run => "a step of ours".to_string(),
+    };
+    let key = match behind {
+        Some((p, r)) => {
+            let list = |i: usize| steps.get(i).map(|s| s.0);
+            let one = if list(p) == list(r) { "in one list" } else { "in two lists" };
+            format!("{rule}: {} then {}, {one}", what(&does[p]), what(&does[r]))
+        }
+        None => format!("{rule}: (no step found)"),
+    };
+    *BEHIND.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(key).or_default() += 1;
 }
 
 /// Diagnostics: record a submission cut performed behind a placed copy.
@@ -786,7 +842,16 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let mut behind = None;
+        let chosen = match plan(&does, stage(), placed_order(), &mut behind) {
+            Err(BEHIND_PLACED) => {
+                #[cfg(feature = "diagnostics")]
+                note_behind(&does, &steps, behind);
+                let _ = behind;
+                return Err(BEHIND_PLACED);
+            }
+            planned => planned?,
+        };
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -1027,6 +1092,12 @@ pub(super) fn log(frames: f64) {
                 redirected,
                 cuts,
             );
+        }
+        let behind = BEHIND.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let mut behind: Vec<_> = behind.into_iter().collect();
+        behind.sort_unstable_by_key(|(_, n)| std::cmp::Reverse(*n));
+        for (key, n) in behind.into_iter().take(5) {
+            tracing::info!("refused behind a copy at its place, per frame: {:.2}: {key}", n as f64 / frames);
         }
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let mut noted: Vec<_> = noted.into_iter().collect();
