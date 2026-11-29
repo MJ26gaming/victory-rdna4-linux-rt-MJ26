@@ -3664,6 +3664,76 @@ impl<'a> Lower<'a> {
         words
     }
 
+    /// Whether this program's loads by address take their view by a loop
+    /// over the wave's distinct copies ([`Lower::memory_peel_words`]):
+    /// `VICTORY_MEMORY_PEEL=1` (loads of 2+ dwords) or `=2` (all), in programs that walk the title's structures
+    /// (not the structure builder's), and not with `VICTORY_MEMORY_NEAR=1`.
+    fn memory_peels(&self, n: u8) -> bool {
+        let level = super::memory_peel();
+        (level >= 2 || (level == 1 && n > 1)) && !self.memory_shares() && !crate::spill::is_spilled(self.x.native)
+    }
+
+    /// `n` dwords at byte `byte` of the raw view at heap slot `slot` (which
+    /// differs between lanes), read with one view per distinct slot in the
+    /// wave: each turn takes the wave's smallest slot not yet read (a
+    /// wave-wide minimum, so the view's index is uniform and the view needs
+    /// no per-load waterfall), and the lanes holding it read. The wave
+    /// operations sit where every lane runs (the loop's head and latch), so
+    /// nothing hangs on how lanes reconverge. Goes on in another block.
+    fn memory_peel_words(&mut self, slot: V, byte: V, n: u8, guard: Option<V>) -> Vec<V> {
+        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
+        let pre = self.cur;
+        let (head, body, latch, exit) =
+            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(head));
+        // Head: the smallest slot of the lanes not done.
+        let done = self.s.m.phi(head, i1t);
+        let olds: Vec<V> = (0..n).map(|_| self.s.m.phi(head, i32t)).collect();
+        let none = self.s.m.i32(u32::MAX);
+        let candidate = self.s.m.select(head, done, none, slot);
+        let (min, unsigned) = (self.s.m.i8(2), self.s.m.i8(1));
+        let turn = self.s.op(head, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[candidate, min, unsigned]);
+        let yes = self.s.m.bool(true);
+        let waiting = self.s.m.bin(head, Bin::Xor, done, yes);
+        let same = self.s.m.cmp(head, pred::EQ, slot, turn);
+        let mine = self.s.m.bin(head, Bin::And, waiting, same);
+        let done_after = self.s.m.bin(head, Bin::Or, done, mine);
+        self.s.m.terminate(head, Term::CondBr(mine, body, latch));
+        // Body: this turn's lanes read through the one view.
+        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        let h = self.s.heap_handle(body, turn, false, false, (11 | 0x1000 | coherent, 0));
+        self.cur = body;
+        let read = self.memory_words(h, byte, n);
+        self.s.m.terminate(body, Term::Br(latch));
+        // Latch: go round while any lane is left.
+        let news: Vec<V> = read
+            .iter()
+            .zip(&olds)
+            .map(|(&r, &o)| {
+                let phi = self.s.m.phi(latch, i32t);
+                self.s.m.set_phi(phi, vec![(r, body), (o, head)]);
+                phi
+            })
+            .collect();
+        let left = self.s.m.bin(latch, Bin::Xor, done_after, yes);
+        let more = self.s.op(latch, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[left]);
+        self.s.m.terminate(latch, Term::CondBr(more, head, exit));
+        // Lanes whose result is not kept (`guard` false) start done: they
+        // add no turns of their own.
+        let start = match guard {
+            Some(g) => self.s.m.bin(pre, Bin::Xor, g, yes),
+            None => self.s.m.bool(false),
+        };
+        self.s.m.set_phi(done, vec![(start, pre), (done_after, latch)]);
+        let iu = self.s.m.undef(i32t);
+        for (&o, &v) in olds.iter().zip(&news) {
+            self.s.m.set_phi(o, vec![(iu, pre), (v, latch)]);
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        self.cur = exit;
+        news
+    }
+
     /// The handle of the raw view of title memory at heap slot `slot`, made
     /// in `block`.
     fn memory_handle(&mut self, block: usize, slot: V) -> V {
@@ -3803,6 +3873,19 @@ impl<'a> Lower<'a> {
             };
             if self.memory_shares() {
                 let words = self.memory_near_words(lo, hi, base, guard, n);
+                for (k, x) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
+            if self.memory_peels(n) {
+                let page = self.memory_page(lo, hi);
+                let (slot, start, there) = self.memory_entry(page, guard, false);
+                self.page_there = Some(there);
+                let k64k = self.s.m.i32(0xFFFF);
+                let within = self.s.m.bin(self.cur, Bin::And, lo, k64k);
+                let byte = self.s.m.bin(self.cur, Bin::Add, start, within);
+                let words = self.memory_peel_words(slot, byte, n, guard);
                 for (k, x) in words.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }

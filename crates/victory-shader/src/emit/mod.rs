@@ -207,6 +207,22 @@ pub fn builder_fences() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_MEMORY_PEEL=1` (off by default; an experiment): a load by
+/// address in a program that walks the title's structures takes its view in
+/// a loop over the wave's distinct copies, one uniform view each, instead
+/// of one non-uniform view per load (which the AMD back end makes a
+/// waterfall per dword). Part of the translation: the shader cache keys on
+/// it.
+/// `1`: loads of two dwords or more; `2`: single dwords too. 0: off.
+pub fn memory_peel() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_MEMORY_PEEL").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
 /// Whether a load by address in a program that walks the title's structures
 /// takes the copy an earlier load of the same 64 KiB page found, without a
 /// look in the directory of its own (`lower.rs` `memory_near`;
