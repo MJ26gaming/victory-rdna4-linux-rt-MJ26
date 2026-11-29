@@ -709,6 +709,21 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
+            // Diagnostics: the translated DXIL by our name (`VICTORY_DXIL_DUMP_DIR`),
+            // to find a pipeline among a D3D12 runtime's own dumps.
+            #[cfg(feature = "diagnostics")]
+            if let Some(dir) = std::env::var_os("VICTORY_DXIL_DUMP_DIR") {
+                let stem: String = format!("{shaders:?}")
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let path = std::path::Path::new(&dir).join(format!("{}.dxil", stem.trim_matches('_')));
+                if let Some(t) = stages.first().and_then(|(s, _)| s.translated())
+                    && !path.exists()
+                {
+                    let _ = std::fs::write(path, &t.host.dxil);
+                }
+            }
             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
             let made = super::library::pipeline(
                 &name,
