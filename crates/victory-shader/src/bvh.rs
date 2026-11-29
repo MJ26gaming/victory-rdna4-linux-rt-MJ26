@@ -178,6 +178,13 @@ pub fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
 /// the others; sorted by entry distance when `sort`, in child order
 /// otherwise.
 pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) -> [u32; 4] {
+    boxes_with(children, boxes, ray, sort, crate::emit::bvh_inverted_miss())
+}
+
+/// [`boxes`], with `inverted_miss` saying whether a box with its minimum
+/// above its maximum on an axis misses on a valid child too
+/// (`VICTORY_BVH_INVERTED_MISS`; a NaN bound is not inverted).
+pub fn boxes_with(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool, inverted_miss: bool) -> [u32; 4] {
     // An infinite inverse (a direction component of 0) would turn an
     // origin exactly on a box's face into a NaN. (Maximum then minimum, as
     // the emitted code: a NaN becomes the lower bound, where `clamp` would
@@ -200,7 +207,8 @@ pub fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort: bool) 
         // there may have inverted infinite bounds, which every ray enters at
         // minus infinity: it would be first of the sorted children and end
         // the walk before them (DexNom/VIctory bc3cd4b0).
-        if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
+        let inverted = inverted_miss && (0..3).any(|a| b[a] > b[3 + a]);
+        if children[n] != NONE && !b[0].is_nan() && !inverted && leave >= enter.max(0.0) && enter < ray.extent {
             ids[n] = children[n];
             distances[n] = enter;
         }
@@ -289,6 +297,22 @@ pub fn half_to_f32(h: u16) -> f32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// With `VICTORY_BVH_INVERTED_MISS` an inverted box on a valid child
+    /// misses; without it every ray enters it first.
+    #[test]
+    fn an_inverted_box_on_a_valid_child() {
+        let inside = |x: f32| [x - 1.0, -1.0, -1.0, x + 1.0, 1.0, 1.0];
+        let (up, down) = (f32::INFINITY, f32::NEG_INFINITY);
+        let flat = [5.0, 1.0, -1.0, 6.0, -1.0, 1.0];
+        let bounds = [inside(30.0), [up, up, up, down, down, down], inside(10.0), flat];
+        let ray = Ray::new([0.0; 3], [1.0, 0.0, 0.0], 100.0);
+        assert_eq!(boxes_with(&[8, 24, 16, 32], &bounds, &ray, true, false)[0], 24);
+        assert_eq!(boxes_with(&[8, 24, 16, 32], &bounds, &ray, true, true), [16, 8, NONE, NONE]);
+        // A NaN bound is not inverted (min-x NaN is switched off as before).
+        let nan = [[1.0, f32::NAN, -1.0, 3.0, 1.0, 1.0], inside(10.0), inside(20.0), inside(40.0)];
+        assert_eq!(boxes_with(&[8, 16, 24, 32], &nan, &ray, true, true), boxes_with(&[8, 16, 24, 32], &nan, &ray, true, false));
+    }
 
     /// An empty slot's inverted infinite bounds do not come before the
     /// children a ray enters (after DexNom/VIctory bc3cd4b0).

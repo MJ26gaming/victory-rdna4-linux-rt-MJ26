@@ -99,6 +99,8 @@ fn build() -> [u8; 32] {
             "VICTORY_LDS_WRITE_ONLY_OK",
             // Whether the ray-tracing node test always misses.
             "VICTORY_RT_MISS",
+            // Whether an inverted box on a valid child misses.
+            "VICTORY_BVH_INVERTED_MISS",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }

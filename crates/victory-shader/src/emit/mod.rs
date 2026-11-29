@@ -235,6 +235,21 @@ pub fn rt_miss() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_MISS").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_BVH_INVERTED_MISS=1` (off by default; a diagnostic): the node
+/// test misses a box whose minimum is above its maximum on any axis even
+/// when its child pointer is valid. Without it every ray enters such a box
+/// at minus infinity and takes it first; if the title's refits leave
+/// emptied subtrees like that, the walks grow over a run. Whether the
+/// console's instruction misses them is not known; this tells whether they
+/// cost.
+///
+/// Part of the translation: the shader cache keys on it (`victory-gpu`'s
+/// does).
+pub fn bvh_inverted_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_INVERTED_MISS").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

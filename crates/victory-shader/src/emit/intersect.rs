@@ -455,6 +455,20 @@ impl<'a> Lower<'a> {
             let hit = self.s.m.bin(c, Bin::And, hit, on);
             let child = self.s.m.cmp(c, pred::NE, children[n], none);
             let hit = self.s.m.bin(c, Bin::And, hit, child);
+            // An inverted box on a valid child misses (`VICTORY_BVH_INVERTED_MISS`;
+            // ordered compares: a NaN bound does not count as inverted).
+            let hit = if crate::emit::bvh_inverted_miss() {
+                let mut inverted = self.s.m.bool(false);
+                for a in 0..3 {
+                    let up = self.s.m.cmp(c, pred::OGT, bx[a], bx[3 + a]);
+                    inverted = self.s.m.bin(c, Bin::Or, inverted, up);
+                }
+                let yes = self.s.m.bool(true);
+                let upright = self.s.m.bin(c, Bin::Xor, inverted, yes);
+                self.s.m.bin(c, Bin::And, hit, upright)
+            } else {
+                hit
+            };
             let hit = match there {
                 Some(there) => self.s.m.bin(c, Bin::And, hit, there[n]),
                 None => hit,
