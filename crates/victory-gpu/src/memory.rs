@@ -177,7 +177,7 @@ struct Memory {
     faulted: usize,
     /// Per host view heap (by address): the first slot of its run, and how
     /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
+    heaps: HashMap<u64, (u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -1286,7 +1286,10 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let key = std::ptr::from_ref(heap) as usize;
+    // By the heap's own number, not its address: a title heap released and
+    // another made at the same address must get a run of its own (the old
+    // key handed it slots it never reserved or filled).
+    let key = heap.id();
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,
         None => {
