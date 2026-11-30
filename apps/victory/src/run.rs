@@ -171,6 +171,11 @@ pub fn run(
     if wrapped > 0 {
         println!("wrapped        {wrapped} imports of {}", victory_hle::rehydrate_prep::DLL);
     }
+    // `VICTORY_SKIP_INTRO=1`: the startup videos run to their end at once.
+    let wrapped = image.wrap_imports(victory_hle::skip_intro::DLL, &victory_hle::skip_intro::wrap)?;
+    if wrapped > 0 {
+        println!("wrapped        {wrapped} imports of {}", victory_hle::skip_intro::DLL);
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.

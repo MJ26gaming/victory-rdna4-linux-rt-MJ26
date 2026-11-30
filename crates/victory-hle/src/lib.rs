@@ -21,6 +21,8 @@ pub mod modules;
 pub mod rehydrate_prep;
 mod registry;
 pub mod runtime;
+#[cfg(windows)]
+pub mod skip_intro;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod thp_collapse;
 

@@ -111,6 +111,7 @@ mod wine;
 
 #[cfg(windows)]
 pub use host::on_failure;
+pub use host::world_entered;
 #[cfg(windows)]
 pub use memory::prepare_inputs;
 
