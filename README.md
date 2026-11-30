@@ -12,11 +12,12 @@ This fork targets **Linux on AMD RDNA4**: Proton GE, vkd3d-proton (D3D12 → Vul
 |---|---|---|
 | Series S, raster | ~49 fps | 42–49 (CPU-bound) |
 | Series S, RT | 25.6 fps | 15–19 |
-| Series X, RT | 28.7 fps | 23.6–28.7 in the cell with `VICTORY_BVH_KEEP_REPLACED=1` (19.9–22.6 without); ~16 in the city before it |
+| Series X, RT | 29.2 fps | 10-min run in the cell with the RT settings below (5-min runs 27.7–29.0, one of 7 at 23.9); 23.6–28.7 before `VICTORY_REHYDRATE_PREP` and `VICTORY_MEMORY_UINT4`; ~16 in the city before them |
 
 - RT uses the title's own BVH builder and traversal, run as translated compute. The `image_bvh_intersect_ray` node test is emulated, because RADV has no hardware BVH intrinsic for this.
 - With RT on, the frame is GPU-bound in the title's traversal passes.
-- **2026-11-29: slow RT launches explained, one cause fixed** (`VICTORY_BVH_KEEP_REPLACED=1`). Some launches were 20–30 % slower than others on identical settings. Dumps showed static ray-tracing structures broken in GPU memory (unpacked into the wrong pages, or with zero inputs), whose instances get huge boxes that every ray walks into. The switch keeps a packed structure's pages in place when another replaces it at the same address (port of VIctory-NVIDIA `49269a7`): +5.2 fps in 4 of 4 A/B pairs, Series X RT. A second cause (inputs of the unpacking not yet in GPU memory) is still being worked on.
+- **2026-11-29: slow RT launches explained, one cause fixed** (`VICTORY_BVH_KEEP_REPLACED=1`). Some launches were 20–30 % slower than others on identical settings. Dumps showed static ray-tracing structures broken in GPU memory (unpacked into the wrong pages, or with zero inputs), whose instances get huge boxes that every ray walks into. The switch keeps a packed structure's pages in place when another replaces it at the same address (port of VIctory-NVIDIA `49269a7`): +5.2 fps in 4 of 4 A/B pairs, Series X RT. A second cause (inputs of the unpacking not yet in GPU memory) is addressed by `VICTORY_REHYDRATE_PREP=1`.
+- **2026-11-29 (night): wider node loads** (`VICTORY_MEMORY_UINT4=1`, with `VICTORY_MEMORY_PEEL=2`). The ray walkers' 16-byte loads read a structured view of the same memory, which the driver loads in one instruction instead of four: about a third as many memory loads in the walk passes. +3.4 fps in 3 of 3 A/B pairs (28.6 vs 25.2), confirmed by a 10-minute run at 29.2.
 - **2026-11-29: the BVH compacted-size race is fixed** (`VICTORY_BVH_SIZE_COPY`, on with the builder). Series X RT went from ~9 to 14.6–19.7 fps, and the frame-time climb during a run is gone.
 
 Details, measurements and next steps: [docs/rt-status.md](docs/rt-status.md).
@@ -27,6 +28,8 @@ Details, measurements and next steps: [docs/rt-status.md](docs/rt-status.md).
 |---|---|
 | `VICTORY_BVH_SIZE_COPY` (on with `VICTORY_BVH_BUILDER=1`; `=0` off) | The title's copies of the builder's compacted sizes are done after their list has run, so they read the real size instead of an older structure's. Port of VIctory-NVIDIA `1788f11`. |
 | `VICTORY_BVH_KEEP_REPLACED=1` | A packed ray-tracing structure replaced by another at the same address keeps its pages, so the builder unpacks the new one where the GPU reads it. Port of VIctory-NVIDIA `49269a7`. Recommended with RT. |
+| `VICTORY_REHYDRATE_PREP=1` | Before the builder unpacks packed ray-tracing structures, the geometry it reads is made ready in GPU memory. Mean +3.5 fps over 4 pairs, fewer slow launches. Recommended with RT. |
+| `VICTORY_MEMORY_UINT4=1` | With `VICTORY_MEMORY_PEEL`: the walkers' aligned 16-byte loads read a structured view of 16-byte elements (one load instead of four). +3.4 fps with RT. `=2` (alignment tested per wave) is slower. Changes shader translation: run `shaders` again. |
 | `VICTORY_MEMORY_PEEL=2` | The ray walkers' loads take one uniform view per distinct memory copy in the wave. About +5 % and half the launch-to-launch spread with RT. Changes shader translation: run `shaders` again. |
 | `VICTORY_FILL_PLACED_SOURCE=1` | A constants fill behind a copy from CPU upload memory reads the copy's source. This removes a ~24 ms/frame CPU wait with RT on. |
 | `VICTORY_BVH_INVERTED_MISS=1` | The emulated node test misses inverted boxes on valid children, as RDNA2 hardware does. |
@@ -86,10 +89,10 @@ This is untested on Windows: run the same commands from a normal (not administra
 Set these as environment variables before steps 2 and 3. **Ray tracing** (the title's own builder and traversal):
 
 ```bash
-VICTORY_BVH_BUILDER=1 VICTORY_RT_MISS=0 VICTORY_PORT_CBV=0 VICTORY_MEMORY_PEEL=2 VICTORY_BVH_KEEP_REPLACED=1
+VICTORY_BVH_BUILDER=1 VICTORY_RT_MISS=0 VICTORY_PORT_CBV=0 VICTORY_MEMORY_PEEL=2 VICTORY_BVH_KEEP_REPLACED=1 VICTORY_REHYDRATE_PREP=1 VICTORY_MEMORY_UINT4=1
 ```
 
-(`VICTORY_MEMORY_PEEL` changes shader translation, so run step 2 with it set.)
+(`VICTORY_MEMORY_PEEL` and `VICTORY_MEMORY_UINT4` change shader translation, so run step 2 with them set.)
 
 **Raster only** (faster; RT light is replaced by a stand-in): `VICTORY_RT_MISS=1 VICTORY_PORT_CBV=1`.
 
