@@ -2058,6 +2058,8 @@ fn activate(physical: &mut Physical, base: usize, bytes: usize) -> bool {
     victory_gpu::title_memory_unguarded(base, bytes, true);
     PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).push(PrivateRegion { base, bytes, refused: false });
     tracing::info!(base = format_args!("{base:#x}"), bytes, "renderer port 1: the 32-bit graphics heap is one allocation of private memory (VICTORY_PORT_PRIVATE)");
+    #[cfg(target_arch = "x86_64")]
+    crate::thp_collapse::start(base, bytes);
     true
 }
 
