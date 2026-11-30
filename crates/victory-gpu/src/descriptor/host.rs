@@ -3262,6 +3262,37 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Makes slot `index` (a dynamic one) a structured unordered access view
+    /// of `stride`-byte elements over the first `len` bytes of `buffer`
+    /// (`VICTORY_MEMORY_UINT4`); `buffer` `None`: a view of nothing (reads
+    /// give zeros, writes are dropped).
+    pub(crate) fn structured_uav_at(&self, index: u32, buffer: Option<&ID3D12Resource>, stride: u32, len: u64) {
+        let Some(host) = host() else { return };
+        let elements = match buffer {
+            Some(_) => (len / u64::from(stride)).clamp(1, u64::from(u32::MAX)) as u32,
+            None => 1,
+        };
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: elements,
+                    StructureByteStride: stride,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            },
+        };
+        // SAFETY: a slot of our heap and a live buffer of at least `len`
+        // bytes, or a null resource, which is allowed with a desc.
+        unsafe { host.device.CreateUnorderedAccessView(buffer, None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, buffer.cloned());
+    }
+
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live shader-visible heap.

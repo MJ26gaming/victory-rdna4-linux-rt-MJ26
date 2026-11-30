@@ -109,6 +109,8 @@ fn build() -> [u8; 32] {
             "VICTORY_MEMORY_NEAR",
             // Whether walkers take one uniform view per distinct copy in the wave.
             "VICTORY_MEMORY_PEEL",
+            // Whether peeled loads of 16 bytes read a structured view of 16-byte elements.
+            "VICTORY_MEMORY_UINT4",
             // Whether peeled loads count their turns (diagnostics).
             "VICTORY_PEEL_COUNT",
         ] {

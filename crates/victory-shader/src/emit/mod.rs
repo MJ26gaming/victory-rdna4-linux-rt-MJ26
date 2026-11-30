@@ -223,6 +223,22 @@ pub fn memory_peel() -> u8 {
     })
 }
 
+/// `VICTORY_MEMORY_UINT4=1` (off by default; an experiment, with
+/// [`memory_peel`]): a peeled load of four dwords whose byte lies on 16
+/// reads one element of a structured view of 16-byte elements of the same
+/// copy ([`MEMORY_STRUCTURED`] slots on from its raw view) instead of the raw
+/// view, which the host's translation reads one dword at a time. Part of the
+/// translation: the shader cache keys on it; the host makes the views.
+pub fn memory_uint4() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_UINT4").is_some_and(|v| v == "1"))
+}
+
+/// With [`memory_uint4`]: how many view-heap slots past a memory copy's raw
+/// view ([`SLOT_MEMORY`]) its structured view of 16-byte elements lies (the
+/// host's run of copy views is twice this long).
+pub const MEMORY_STRUCTURED: u32 = 1 << 12;
+
 /// `VICTORY_PEEL_COUNT=1` or `=2` (diagnostics, with [`memory_peel`]; use
 /// `2` since the counts went per pass: a translation cached under `1` wrote
 /// one pair only): each peeled

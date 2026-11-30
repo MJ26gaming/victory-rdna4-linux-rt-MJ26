@@ -3709,15 +3709,20 @@ impl<'a> Lower<'a> {
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         let h = self.s.heap_handle(body, turn, false, false, (11 | 0x1000 | coherent, 0));
         self.cur = body;
-        let read = self.memory_words(h, byte, n);
-        self.s.m.terminate(body, Term::Br(latch));
+        let read = if n == 4 && super::memory_uint4() {
+            self.memory_uint4_words(turn, h, byte, coherent)
+        } else {
+            self.memory_words(h, byte, n)
+        };
+        let body_end = self.cur;
+        self.s.m.terminate(body_end, Term::Br(latch));
         // Latch: go round while any lane is left.
         let news: Vec<V> = read
             .iter()
             .zip(&olds)
             .map(|(&r, &o)| {
                 let phi = self.s.m.phi(latch, i32t);
-                self.s.m.set_phi(phi, vec![(r, body), (o, head)]);
+                self.s.m.set_phi(phi, vec![(r, body_end), (o, head)]);
                 phi
             })
             .collect();
@@ -3755,6 +3760,62 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         news
+    }
+
+    /// [`Lower::memory_peel_words`]' read of four dwords at byte `byte` of the
+    /// copy whose raw view `raw` is at the (uniform) heap slot `slot`, with
+    /// `VICTORY_MEMORY_UINT4=1`: a lane whose byte lies on 16 reads element
+    /// `byte / 16` of the copy's structured view of 16-byte elements
+    /// ([`super::MEMORY_STRUCTURED`] slots on), which the host's translation
+    /// reads as one vector (the raw view's read, whatever alignment it is
+    /// said to have, becomes four dword reads); any other lane reads the raw
+    /// view. Goes on in another block.
+    fn memory_uint4_words(&mut self, slot: V, raw: V, byte: V, coherent: u32) -> Vec<V> {
+        let i32t = self.s.t.i32;
+        let head = self.cur;
+        let (k15, zero) = (self.s.m.i32(15), self.s.m.i32(0));
+        let low = self.s.m.bin(head, Bin::And, byte, k15);
+        let aligned = self.s.m.cmp(head, pred::EQ, low, zero);
+        let (whole, part, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(aligned, whole, part));
+        // On 16: one element of the structured view.
+        self.cur = whole;
+        let run = self.s.m.i32(super::MEMORY_STRUCTURED);
+        let at = self.s.m.bin(whole, Bin::Add, slot, run);
+        let h = self.s.heap_handle(whole, at, false, false, (12 | 0x1000 | coherent, 16));
+        let k4 = self.s.m.i32(4);
+        let index = self.s.m.bin(whole, Bin::LShr, byte, k4);
+        let (mask, align) = (self.s.m.i8(0xF), self.s.m.i32(16));
+        let r = self.s.op(
+            whole,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, index, zero, mask, align],
+        );
+        let whole_words: Vec<V> = (0..4)
+            .map(|k| {
+                let x = self.s.m.extract(whole, r, k);
+                self.as_int(x)
+            })
+            .collect();
+        self.s.m.terminate(whole, Term::Br(join));
+        // Anywhere else: the raw view, as without the switch.
+        self.cur = part;
+        let part_words = self.memory_words(raw, byte, 4);
+        let part_end = self.cur;
+        self.s.m.terminate(part_end, Term::Br(join));
+        self.cur = join;
+        whole_words
+            .iter()
+            .zip(&part_words)
+            .map(|(&w, &p)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(w, whole), (p, part_end)]);
+                phi
+            })
+            .collect()
     }
 
     /// The handle of the raw view of title memory at heap slot `slot`, made
