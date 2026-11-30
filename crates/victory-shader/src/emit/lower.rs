@@ -24,6 +24,10 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// Hardware ray tracing (`VICTORY_HW_RT=1`): the console's traversal loops
+/// lifted to DXR 1.1 `RayQuery` (after VIctory-NVIDIA PR #3706).
+#[path = "rayquery.rs"]
+pub(super) mod rayquery;
 
 /// Format loads that move 16-bit halves without the d16 form, a child
 /// module so it shares the emitter's state.
@@ -64,6 +68,11 @@ pub(crate) struct Lowered {
     pub half_views: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
+    /// See [`super::RayQueries::tlas_srvs`].
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Ray queries lifted to `RayQuery`, of the traversal loops found
+    /// ([`rayquery::Plan::counts`]), and why the first one left was not.
+    pub ray_queries: super::RayQueries,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
     /// Heap handles made with a non-uniform index.
@@ -118,9 +127,43 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    // (without `VICTORY_HW_RT=1` the plan is empty: the program is lowered
+    // as it always was, `lower_with` with nothing lifted)
+    let plan = rayquery::analyze(parts);
+    if !plan.is_active() {
+        let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
+        l.ray_queries = plan.counts();
+        return Ok(l);
+    }
+    let counts = plan.counts();
+    // A program the lifted form does not lower is lowered again without it:
+    // the software traversal (`intersect.rs`) for every query of it.
+    match lower_with(parts, counted, plan) {
+        Ok(mut l) => {
+            l.ray_queries = counts;
+            Ok(l)
+        }
+        Err(e) => {
+            let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
+            l.ray_queries = super::RayQueries {
+                found: counts.found,
+                why: Some(rayquery::lowering_refused(&e)),
+                ..Default::default()
+            };
+            Ok(l)
+        }
+    }
+}
+
+/// [`lower_counted`] with the ray queries of `plan` lifted (none: the
+/// program as it always was).
+fn lower_with(parts: &Parts, counted: bool, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
+    let lift = plan.is_active();
+    let mut plan = Some(plan);
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        let rq = plan.take().unwrap_or_default();
+        match Lower::new_with(parts, &bad, rq).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -128,6 +171,9 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
                         offset: 0,
                         what: "a phi that does not settle",
                     });
+                }
+                if lift {
+                    plan = Some(rayquery::analyze(parts));
                 }
             }
             Err(Stop::Fail(e)) => return Err(e),
@@ -425,6 +471,14 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// The lifted ray queries (`VICTORY_HW_RT=1`, [`rayquery`]); empty otherwise.
+    rq: rayquery::Plan,
+    /// `RayQuery` handle per lifted query.
+    rq_handles: HashMap<usize, V>,
+    /// Selector join per merged query ([`rayquery::MergedQuery`]).
+    rq_merge_phis: HashMap<usize, V>,
+    /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
+    tlas_srvs: Vec<(u8, u8, u32)>,
 }
 
 /// One look in the directory of title memory ([`Lower::memory_near`]): what
@@ -1610,7 +1664,11 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    /// With `rq` the ray queries lifted to `RayQuery` ([`rayquery::analyze`]):
+    /// the analyses below leave out what the lifted loops were (their LDS
+    /// stack, their lane reads), which the program no longer runs. With an
+    /// empty plan (always without `VICTORY_HW_RT=1`) nothing is left out.
+    fn new_with(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, rq: rayquery::Plan) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1621,7 +1679,20 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
-        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        // (with ray queries lifted: what the program still runs, not the
+        // traversal loops it no longer has, [`rayquery::Plan::is_eliminated`])
+        let rq_ref = &rq;
+        let insts = || {
+            p.blocks.iter().enumerate().flat_map(move |(b, blk)| {
+                blk.insts
+                    .iter()
+                    .enumerate()
+                    .filter(move |&(i, _)| !rq_ref.is_eliminated(b, i))
+                    .map(|(_, inst)| inst)
+            })
+        };
+        // (a lifted program's masks that stay constant per lane were the traversal's)
+        let lane_constant_masks = |st: &Structured| !rq_ref.is_active() && lane_constant_masks(st);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -1644,7 +1715,13 @@ impl<'a> Lower<'a> {
         let mut mirror: Option<LaneMirror> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            // (a lifted program whose only LDS was the traversal's stack has none)
+            let live_lds = !rq_ref.is_active()
+                || insts().any(|i| {
+                    matches!(i.fields, Fields::Ds { .. })
+                        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+                });
+            s.lds_dwords = if live_lds { cs.lds_bytes() / 4 } else { 0 };
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -2013,6 +2090,10 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            tlas_srvs: rq.tlas_bindings.clone(),
+            rq,
+            rq_handles: HashMap::new(),
+            rq_merge_phis: HashMap::new(),
         }
     }
 
@@ -2638,8 +2719,13 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`).
+        // Loop headers count iterations (`LOOP_LIMIT`). Not those of lifted
+        // ray queries (no longer loops) nor blocks inside them (a callback's
+        // own loops get their counters in `emit_ray_query`).
         for &b in &order {
+            if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
+                continue;
+            }
             let header = p.blocks[b]
                 .preds
                 .iter()
@@ -2658,6 +2744,9 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
+            if self.rq.skipped_blocks.contains(&b) {
+                continue;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -2667,6 +2756,16 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            if self.rq.by_header.contains_key(&b) {
+                self.emit_ray_query(b)?;
+                continue;
+            }
+            if let Some(mids) = self.rq.merged_by_block.get(&b).cloned() {
+                for midx in mids {
+                    let v = self.s.m.phi(self.cur, self.s.t.i32);
+                    self.rq_merge_phis.insert(midx, v);
+                }
+            }
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
@@ -2711,8 +2810,10 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        // (the lifted queries' structures are root SRVs too, [`super::SLOT_TLAS_BASE`])
+        let root_srvs = self.s.root_srvs.iter().chain(&self.s.root_tlas).map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
@@ -2730,6 +2831,8 @@ impl<'a> Lower<'a> {
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
+            tlas_srvs,
+            ray_queries: super::RayQueries::default(),
         })
     }
 
@@ -6092,6 +6195,20 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        // A lifted query's leftovers: a constant, or one of its getters
+        // (both maps empty without `VICTORY_HW_RT=1`).
+        if let Some(&val) = self.rq.dead_sites.get(&(b, i)) {
+            let k = self.s.m.i32(val);
+            for &(r, w) in &inst.writes {
+                if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && r != Reg::Scc {
+                    self.vals.insert(w, Val::I32(k));
+                }
+            }
+            return Ok(());
+        }
+        if self.rq.attr_loads.contains_key(&(b, i)) {
+            return self.emit_rq_attr_load(b, i).map_err(|w| unsupported(offset, w));
+        }
         let name = inst.name();
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
@@ -13621,6 +13738,10 @@ impl<'a> Lower<'a> {
                 .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                // (a lifted query's header has no back edge left)
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
@@ -13670,6 +13791,9 @@ impl<'a> Lower<'a> {
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
@@ -13745,6 +13869,22 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
+        }
+        // A merged query's selector: which query brought each edge (none: a miss).
+        for (midx, phi_v) in std::mem::take(&mut self.rq_merge_phis) {
+            let mq = &self.rq.merged_queries[midx];
+            let b = mq.merge_block;
+            let mut incoming = Vec::new();
+            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                if self.rq.by_header.contains_key(&b) && self.rq.skipped_blocks.contains(&q) {
+                    continue;
+                }
+                let Some(qb) = self.tail[q] else { continue };
+                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let tag = mq.pred_query[n].map_or(u32::MAX, |qi| qi as u32);
+                incoming.push((self.s.m.i32(tag), qb));
+            }
+            self.s.m.set_phi(phi_v, incoming);
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);

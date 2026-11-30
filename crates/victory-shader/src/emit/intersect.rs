@@ -132,7 +132,12 @@ impl<'a> Lower<'a> {
             x.push(self.i32_of(v)?);
         }
         let pointer = x[0];
-        if crate::emit::rt_miss() {
+        // With `VICTORY_HW_RT=1` (`hw_rt`) a loop left unlifted (`rayquery.rs`)
+        // would walk console-format structures the hardware path does not keep
+        // up (stale or unwritten nodes, a walk that may not end): it always
+        // misses, whatever `VICTORY_RT_MISS` says. Without the switch this is
+        // `rt_miss` alone, as before.
+        if crate::emit::rt_miss() || crate::emit::hw_rt() {
             // A box node: no child; any other kind: the triangle miss.
             let head = self.cur;
             let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));

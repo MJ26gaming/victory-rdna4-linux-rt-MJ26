@@ -218,6 +218,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader(container)?;
+    note_ray_queries(container, &host.ray_queries);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -242,6 +243,29 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores_by_address,
         picks: Default::default(),
     })
+}
+
+/// With `VICTORY_HW_RT=1`: one line for a compute program with traversal
+/// loops as its translation comes (from the translator or the shader cache),
+/// how many of them were lifted to `RayQuery` and why the first that was not.
+/// Nothing without the switch (the record is empty then).
+fn note_ray_queries(container: &[u8], q: &victory_shader::emit::RayQueries) {
+    if !victory_shader::emit::hw_rt() || q.found() == 0 {
+        return;
+    }
+    let hash = blake3::hash(container);
+    let program: String = hash.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    tracing::info!(
+        program = %program,
+        "ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), fell back: {}",
+        q.lifted(),
+        q.found(),
+        q.lifted[0],
+        q.found[0],
+        q.lifted[1],
+        q.found[1],
+        q.why.as_deref().unwrap_or("none")
+    );
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder

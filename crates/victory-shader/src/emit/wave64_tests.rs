@@ -138,6 +138,7 @@ fn lowered_counted(
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
     Ok(HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -278,6 +279,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let lowered = lowered.expect("lower");
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -916,6 +918,7 @@ fn run_wave32_lds_on_hardware(
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: low.dxil,
         user_data: low.user_data,
@@ -1334,6 +1337,7 @@ fn lds_unresolved_write_only_refused_under_analyze_and_allowed_under_write_only_
         v.validate(&mut copy).expect("DXIL validation failed");
     }
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: low.dxil,
         user_data: low.user_data,

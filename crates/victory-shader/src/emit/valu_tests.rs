@@ -172,6 +172,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
     .expect("lower");
 
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -1910,6 +1911,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
     .expect("lower");
 
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2150,6 +2152,7 @@ fn halves_go_through_a_table_as_they_are_and_name_their_views() {
     .expect("lower");
     assert_eq!(lowered.half_views, [(1, 0), (1, 8)]);
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2426,6 +2429,7 @@ fn a_format_load_read_as_halves_loads_the_integer() {
         })
         .expect("lower");
         HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Cs,
             dxil: l.dxil,
             user_data: l.user_data,
