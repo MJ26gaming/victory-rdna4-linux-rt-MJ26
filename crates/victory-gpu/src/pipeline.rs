@@ -218,7 +218,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = crate::shader_cache::host_shader(container)?;
-    note_ray_queries(container, &host.ray_queries);
+    crate::hwrt::note_program(container, &host.ray_queries);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -243,29 +243,6 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores_by_address,
         picks: Default::default(),
     })
-}
-
-/// With `VICTORY_HW_RT=1`: one line for a compute program with traversal
-/// loops as its translation comes (from the translator or the shader cache),
-/// how many of them were lifted to `RayQuery` and why the first that was not.
-/// Nothing without the switch (the record is empty then).
-fn note_ray_queries(container: &[u8], q: &victory_shader::emit::RayQueries) {
-    if !victory_shader::emit::hw_rt() || q.found() == 0 {
-        return;
-    }
-    let hash = blake3::hash(container);
-    let program: String = hash.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
-    tracing::info!(
-        program = %program,
-        "ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), fell back: {}",
-        q.lifted(),
-        q.found(),
-        q.lifted[0],
-        q.found[0],
-        q.lifted[1],
-        q.found[1],
-        q.why.as_deref().unwrap_or("none")
-    );
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -419,9 +396,12 @@ fn ray_programs_are_known_by_name() {
 /// `VICTORY_ACTIVATE_RAYS=1`.
 #[cfg(windows)]
 pub(crate) fn skips_rt_skin(this: This) -> bool {
+    // (Hardware ray tracing, `VICTORY_HW_RT=1`, has real structures too: the
+    // skinning feeds its builds and the rest traces and shades their rays.)
     fn off(switch: &str) -> bool {
         victory_shader::emit::rt_miss()
             && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+            && !crate::hwrt::requested()
             && std::env::var_os(switch).is_none_or(|v| v != "1")
     }
     static SKIN: OnceLock<bool> = OnceLock::new();
@@ -493,6 +473,15 @@ pub(crate) fn builder_rests(why: &'static str) {
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
         tracing::warn!(why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
     }
+}
+
+/// Whether the title's rays find what is there this frame: its structure
+/// builder runs, or hardware ray tracing (`VICTORY_HW_RT=1`, [`crate::hwrt`])
+/// builds the structures. The stand-in for traced light (`crate::ambient`)
+/// stands aside then. Without `VICTORY_HW_RT` this is [`builder_runs`].
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs() || crate::hwrt::active()
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see

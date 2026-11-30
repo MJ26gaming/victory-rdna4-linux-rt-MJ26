@@ -26,6 +26,7 @@ Details, measurements and next steps: [docs/rt-status.md](docs/rt-status.md).
 
 | Switch | What it does |
 |---|---|
+| `VICTORY_HW_RT=1` | Hardware ray tracing (DXR 1.1, a card with ray-tracing tier 1.1): the title's `XboxBvhBuilder.dll` is replaced and its structures are built by the host card, and the title's traversal loops become `RayQuery`. Instead of `VICTORY_BVH_BUILDER` (which it turns off; `VICTORY_REHYDRATE_PREP` and `VICTORY_RT_MISS` are then not needed). Being measured. Changes shader translation: run `shaders` again. Port of VIctory-NVIDIA PR #3706. `VICTORY_HW_RT_REFIT=0` rebuilds instead of refitting; `VICTORY_HW_RT_LIFT=0` (diagnostic) lifts no loop. |
 | `VICTORY_BVH_SIZE_COPY` (on with `VICTORY_BVH_BUILDER=1`; `=0` off) | The title's copies of the builder's compacted sizes are done after their list has run, so they read the real size instead of an older structure's. Port of VIctory-NVIDIA `1788f11`. |
 | `VICTORY_BVH_KEEP_REPLACED=1` | A packed ray-tracing structure replaced by another at the same address keeps its pages, so the builder unpacks the new one where the GPU reads it. Port of VIctory-NVIDIA `49269a7`. Recommended with RT. |
 | `VICTORY_REHYDRATE_PREP=1` | Before the builder unpacks packed ray-tracing structures, the geometry it reads is made ready in GPU memory. Mean +3.5 fps over 4 pairs, fewer slow launches. Recommended with RT. |

@@ -54,6 +54,18 @@ pub fn wrap(name: &str, original: usize) -> Option<usize> {
     if mode() == Mode::Off || original == 0 {
         return None;
     }
+    // With hardware ray tracing (`VICTORY_HW_RT=1`) the import is the HLE
+    // builder's (`modules::xboxbvh`): the host reads each structure's
+    // geometry itself when it builds (decoded on the CPU or copied on the
+    // card), and no console program unpacks anything, so there is nothing
+    // to make ready by address. Not wrapped then.
+    if victory_gpu::hwrt::requested() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!("VICTORY_REHYDRATE_PREP ignored with VICTORY_HW_RT=1: the HLE builder reads the geometry itself");
+        }
+        return None;
+    }
     if !name.strip_prefix('?')?.starts_with("RehydrateRaytracingAccelerationStructureBatched2X@") {
         return None;
     }
