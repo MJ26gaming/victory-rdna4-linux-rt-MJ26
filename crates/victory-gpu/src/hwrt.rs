@@ -122,7 +122,7 @@ pub(crate) fn active() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Xbox GDK / D3D12 DXR ABI structs (verified against XboxBvhBuilder.dll)
+// D3D12 DXR ABI structs as the title passes them (layout checked against the title's XboxBvhBuilder.dll calls; as in VIctory-NVIDIA PR #3706)
 // ---------------------------------------------------------------------------
 
 /// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS` (24 bytes).
