@@ -3685,6 +3685,22 @@ impl<'a> Lower<'a> {
         let pre = self.cur;
         let (head, body, latch, exit) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        // `VICTORY_MEMORY_UINT4=2`: whether every lane that reads has its
+        // byte on 16, tested once by the whole wave (every lane runs here).
+        let wave_aligned = (n == 4 && super::memory_uint4() == 2).then(|| {
+            let (k15, zero) = (self.s.m.i32(15), self.s.m.i32(0));
+            let low = self.s.m.bin(pre, Bin::And, byte, k15);
+            let aligned = self.s.m.cmp(pre, pred::EQ, low, zero);
+            let ok = match guard {
+                Some(g) => {
+                    let yes = self.s.m.bool(true);
+                    let idle = self.s.m.bin(pre, Bin::Xor, g, yes);
+                    self.s.m.bin(pre, Bin::Or, aligned, idle)
+                }
+                None => aligned,
+            };
+            self.s.op(pre, "waveAllTrue", Attr::NoUnwind, i1t, 114, &[ok])
+        });
         self.s.m.terminate(pre, Term::Br(head));
         // Head: the smallest slot of the lanes not done.
         let done = self.s.m.phi(head, i1t);
@@ -3709,8 +3725,8 @@ impl<'a> Lower<'a> {
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         let h = self.s.heap_handle(body, turn, false, false, (11 | 0x1000 | coherent, 0));
         self.cur = body;
-        let read = if n == 4 && super::memory_uint4() {
-            self.memory_uint4_words(turn, h, byte, coherent)
+        let read = if n == 4 && super::memory_uint4() != 0 {
+            self.memory_uint4_words(turn, h, byte, coherent, wave_aligned)
         } else {
             self.memory_words(h, byte, n)
         };
@@ -3770,12 +3786,20 @@ impl<'a> Lower<'a> {
     /// reads as one vector (the raw view's read, whatever alignment it is
     /// said to have, becomes four dword reads); any other lane reads the raw
     /// view. Goes on in another block.
-    fn memory_uint4_words(&mut self, slot: V, raw: V, byte: V, coherent: u32) -> Vec<V> {
+    /// `wave_aligned` (`VICTORY_MEMORY_UINT4=2`): the wave's own test, the
+    /// same for every lane, in place of each lane's.
+    fn memory_uint4_words(&mut self, slot: V, raw: V, byte: V, coherent: u32, wave_aligned: Option<V>) -> Vec<V> {
         let i32t = self.s.t.i32;
         let head = self.cur;
-        let (k15, zero) = (self.s.m.i32(15), self.s.m.i32(0));
-        let low = self.s.m.bin(head, Bin::And, byte, k15);
-        let aligned = self.s.m.cmp(head, pred::EQ, low, zero);
+        let zero = self.s.m.i32(0);
+        let aligned = match wave_aligned {
+            Some(all) => all,
+            None => {
+                let k15 = self.s.m.i32(15);
+                let low = self.s.m.bin(head, Bin::And, byte, k15);
+                self.s.m.cmp(head, pred::EQ, low, zero)
+            }
+        };
         let (whole, part, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(head, Term::CondBr(aligned, whole, part));
         // On 16: one element of the structured view.

@@ -1293,7 +1293,7 @@ pub(crate) fn ready(
             // Held for the heap's life: not given back with a list's slots.
             // `VICTORY_MEMORY_UINT4`: twice as long, the structured views
             // of 16-byte elements following the raw ones.
-            let uint4 = victory_shader::emit::memory_uint4();
+            let uint4 = victory_shader::emit::memory_uint4() != 0;
             let base = heap.dynamic(if uint4 { 2 * STRUCTURED } else { COPIES + 1 })?;
             // Every slot of the run: a number shows no view of another kind.
             for n in 0..=COPIES {
@@ -1308,7 +1308,7 @@ pub(crate) fn ready(
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
         let (_, len) = shadow.span();
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
-        if victory_shader::emit::memory_uint4() {
+        if victory_shader::emit::memory_uint4() != 0 {
             heap.structured_uav_at(base + STRUCTURED + 1 + n as u32, Some(&shadow.buffer), 16, len);
         }
     }

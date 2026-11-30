@@ -229,9 +229,16 @@ pub fn memory_peel() -> u8 {
 /// copy ([`MEMORY_STRUCTURED`] slots on from its raw view) instead of the raw
 /// view, which the host's translation reads one dword at a time. Part of the
 /// translation: the shader cache keys on it; the host makes the views.
-pub fn memory_uint4() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_UINT4").is_some_and(|v| v == "1"))
+/// `1`: each lane tests its own byte; `2`: the wave tests all its lanes'
+/// bytes once, before the loop, and reads one way or the other (no branch
+/// between lanes in the loop). 0: off.
+pub fn memory_uint4() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_MEMORY_UINT4").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
 }
 
 /// With [`memory_uint4`]: how many view-heap slots past a memory copy's raw
